@@ -815,6 +815,21 @@ test('task model and reasoning selections are persisted with the task', async (c
     reasoningMode: 'pro',
   });
   assert.equal(proTask.reasoningMode, 'pro');
+  for (const model of ['gpt-6-sol', 'gpt-6-luna']) {
+    for (const reasoningMode of ['default', 'low', 'medium', 'high', 'extra-high']) {
+      const gpt6Task = await tasks.createTask({
+        taskText: `Use ${model} with ${reasoningMode} reasoning.`,
+        repositories: [repository],
+        model,
+        reasoningMode,
+      });
+      assert.equal(gpt6Task.model, model);
+      assert.equal(gpt6Task.reasoningMode, reasoningMode);
+      const storedGpt6Task = await tasks.getTask(gpt6Task.taskId);
+      assert.equal(storedGpt6Task.model, model);
+      assert.equal(storedGpt6Task.reasoningMode, reasoningMode);
+    }
+  }
   for (const reasoningMode of ['standard', 'extended']) {
     const astraTask = await tasks.createTask({
       taskText: `Use Astra with ${reasoningMode} thinking.`,

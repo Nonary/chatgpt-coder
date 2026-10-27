@@ -5,6 +5,7 @@ const {
   taskModelDefaultReasoning,
 } = require('../../../shared/chatgpt');
 const { isDarkTheme, observeTheme } = require('../ui/theme');
+const { deepQuery, findComposer } = require('./composer');
 
 const PICKER_TAG = 'patchwork-model-selector';
 const MENU_TAG = 'patchwork-model-menu';
@@ -13,7 +14,10 @@ const PICKER_ID = 'patchwork-task-model-selector';
 const MENU_ID = 'patchwork-task-model-menu';
 const SLOT_ID = 'patchwork-task-model-selector-slot';
 const SUPPRESSION_ID = 'patchwork-native-model-selector-suppression';
+const NATIVE_HIDDEN_ATTRIBUTE = 'data-patchwork-native-model-hidden';
+const suppressedNativePickers = new Set();
 const MUTATION_SETTLE_MILLISECONDS = 250;
+const PICKER_RUNTIME_REVISION = 'empty-composer-v1';
 const MENU_HEIGHT = 412;
 const MENU_WIDTH = 260;
 
@@ -29,13 +33,17 @@ const NATIVE_PICKER_SELECTOR = [
   'button[class*="composer-intelligence-button"]',
 ].join(', ');
 
-const NATIVE_PICKER_LABEL = /^(?:ChatGPT(?:\s+[56](?:\.\d+)*)?|GPT-[56](?:\.\d+)*(?:\s+(?:Astra|Sol|Luna|Instant|Thinking|Auto|Pro))?|6\s+Astra|5\.6\s+(?:Sol|Luna)|Instant|Thinking(?:\s+mini)?|Auto|Pro)$/i;
-const COMPOSER_PROMPT_SELECTOR = '#prompt-textarea, [data-testid=\"prompt-textarea\"]';
+const NATIVE_PICKER_LABEL = /^(?:ChatGPT(?:\s+[56](?:\.\d+)*)?|GPT-[56](?:\.\d+)*(?:\s+(?:Astra|Sol|Luna|Instant|Thinking|Auto|Pro))?|6\s+(?:Astra|Sol|Luna)|5\.6\s+(?:Sol|Luna)|Instant|Thinking(?:\s+mini)?|Auto|Pro)$/i;
 const COMPOSER_SEND_SELECTOR = '[data-testid=\"send-button\"], button[aria-label^=\"Send\" i]';
+const COMPOSER_SURFACE_SELECTOR = 'form, [data-composer-surface], [data-composer-surface-variant]';
+const COMPOSER_ACTION_ROW_SELECTOR = '[data-composer-footer-responsive], [data-composer-utility-bar-scroll-area]';
+const MODEL_CONTROL_SELECTOR = 'button, [role="button"], [role="combobox"], [aria-haspopup="menu"]';
 
 const MENU_ITEMS = [
   { section: 'Model' },
   { choice: 'model:astra', label: 'GPT-6 Astra' },
+  { choice: 'model:gpt-6-sol', label: 'GPT-6 Sol' },
+  { choice: 'model:gpt-6-luna', label: 'GPT-6 Luna' },
   { choice: 'model:sol', label: 'GPT-5.6 Sol' },
   { choice: 'model:luna', label: 'GPT-5.6 Luna' },
   { divider: true },
@@ -120,7 +128,9 @@ function displayModel(current = selection) {
 }
 
 function compactModelLabel(model) {
-  return model === 'astra' ? 'Astra' : model === 'luna' ? 'Luna' : 'Sol';
+  return model === 'astra' ? 'Astra'
+    : model === 'luna' || model === 'gpt-6-luna' ? 'Luna'
+      : 'Sol';
 }
 
 function reasoningLabel(mode) {
@@ -180,14 +190,14 @@ function setSelection({ model, reasoningMode } = {}) {
   if (model) selection.model = model;
   if (reasoningMode) selection.reasoningMode = reasoningMode;
   if (!taskModelSupportsReasoning(displayModel(), selection.reasoningMode)) selection.reasoningMode = taskModelDefaultReasoning(selection.model);
-  const picker = document.getElementById(PICKER_ID);
+  const picker = pickerElement(PICKER_ID);
   picker?.__patchworkRender?.();
   session?.menu?.renderMenu?.();
   return currentSelection();
 }
 
 function isInstalled() {
-  return Boolean(session && document.getElementById(PICKER_ID));
+  return Boolean(session && pickerElement(PICKER_ID));
 }
 
 // A new-chat transition removes and recreates ChatGPT's composer. The current
@@ -200,6 +210,10 @@ function hasActiveSelection() {
 }
 
 /* ----------------------------------------------------------------- DOM helpers */
+
+function pickerElement(id) {
+  return document.getElementById(id) || deepQuery(`#${id}`);
+}
 
 function el(tag, attributes = {}, children = []) {
   const node = document.createElement(tag);
@@ -246,7 +260,7 @@ function persistSelection() {
 /* --------------------------------------------------------------------- widgets */
 
 function buildMenu(picker, renderPicker) {
-  document.getElementById(MENU_ID)?.remove();
+  pickerElement(MENU_ID)?.remove();
   const host = el(MENU_TAG, {
     id: MENU_ID,
     style: 'position:fixed;z-index:2147483647;left:0;top:0;',
@@ -316,7 +330,7 @@ function buildMenu(picker, renderPicker) {
   return { host, options, renderMenu };
 }
 
-// The picker is mounted inside the slot that replaced ChatGPT's own control, so
+// The picker is mounted beside ChatGPT's hidden native control, so
 // it inherits the composer's position and moves with it. Nothing is positioned
 // against the viewport, which is what previously left it stranded over the dock.
 function mountPicker(picker, slot) {
@@ -324,10 +338,9 @@ function mountPicker(picker, slot) {
   slot.append(picker);
 }
 
-// The native control is replaced by a same-sized invisible slot so the composer's
-// flex layout does not reflow when Patchwork's picker floats over it.
+// A same-sized slot keeps the composer stable while its native control is hidden.
 function resizeLayoutSlot(picker) {
-  const slot = document.getElementById(SLOT_ID);
+  const slot = pickerElement(SLOT_ID);
   if (!slot) return;
   const bounds = picker.getBoundingClientRect();
   const width = Math.ceil(Math.max(Number(slot.dataset.nativeWidth || 0), bounds.width));
@@ -384,8 +397,29 @@ function buildPicker() {
 
 /* ------------------------------------------------------- native picker takeover */
 
+function findRadixModelPickers() {
+  return [...document.querySelectorAll('[id^="radix-"]')].flatMap((root) => {
+    if (![...root.children].some((child) => child.tagName?.toLowerCase() === 'svg')) return [];
+    const candidate = root.closest(MODEL_CONTROL_SELECTOR);
+    if (!candidate || candidate.closest(`${PICKER_TAG}, ${MENU_TAG}, #patchwork-root`)) return [];
+    if (candidate.getAttribute('aria-haspopup') !== 'menu'
+      && candidate.getAttribute('aria-expanded') === null) return [];
+    const ownLabels = [candidate.getAttribute('aria-label'), candidate.getAttribute('title'), candidate.textContent]
+      .map((value) => String(value || '').replace(/\s+/g, ' ').trim());
+    const parentLabel = String(candidate.parentElement?.textContent || '').replace(/\s+/g, ' ').trim();
+    // Icon-only Radix triggers can have their model label next to the button.
+    // Require a model-specific own label or an exact short parent label: looking
+    // for model words anywhere in the action row would also match Attach menus.
+    const ownModelLabel = ownLabels.some((label) => NATIVE_PICKER_LABEL.test(label)
+      || /\b(?:model selector|current model|select model|choose model)\b/i.test(label));
+    const adjacentModelLabel = !ownLabels.some(Boolean) && NATIVE_PICKER_LABEL.test(parentLabel);
+    return ownModelLabel || adjacentModelLabel ? [candidate] : [];
+  });
+}
+
 function findNativePickers(scanLabels = true) {
   const selectorMatched = [...document.querySelectorAll(NATIVE_PICKER_SELECTOR)];
+  const radixMatched = findRadixModelPickers();
   // The semantic fallback measures every button on the page. Use it only for
   // the initial/periodic guard scan; ordinary ChatGPT mutations first take the
   // cheap selector path used by its current composer.
@@ -399,27 +433,63 @@ function findNativePickers(scanLabels = true) {
         && bounds.height > 0 && bounds.height <= 64
         && labels.some((text) => NATIVE_PICKER_LABEL.test(text));
     });
-  return [...new Set([...selectorMatched, ...labelMatched]
-    .map((anchor) => anchor.closest('button, [role="button"], [aria-haspopup="menu"]') || anchor))]
-    .filter((candidate) => !candidate.closest(PICKER_TAG));
+  return [...new Set([...selectorMatched, ...radixMatched, ...labelMatched]
+    .map((anchor) => anchor.closest(MODEL_CONTROL_SELECTOR) || anchor))]
+    .filter((candidate) => !candidate.closest(`${PICKER_TAG}, ${MENU_TAG}, #patchwork-root`));
 }
 
 function findComposerActionRow() {
-  const prompt = document.querySelector(COMPOSER_PROMPT_SELECTOR);
-  const composer = prompt?.closest('form, [data-composer-surface]');
-  const sendButton = composer?.querySelector(COMPOSER_SEND_SELECTOR);
-  if (!prompt || !composer || !sendButton) return null;
+  const prompt = findComposer();
+  if (!prompt || prompt.closest('#patchwork-root')) return null;
+  // Install runs before setPrompt. Empty composers can show voice controls,
+  // not Send, so the native footer/utility bar is the preferred anchor.
+  let composer = prompt.closest(COMPOSER_SURFACE_SELECTOR) || prompt.parentElement;
+  for (let depth = 0; composer && depth < 6; depth += 1, composer = composer.parentElement) {
+    if (composer === document.body || composer === document.documentElement
+      || composer.matches('main, [role="main"]')) break;
+    const row = [...composer.querySelectorAll(COMPOSER_ACTION_ROW_SELECTOR)]
+      .find((candidate) => !candidate.contains(prompt) && candidate.querySelector('button, [role="button"]'));
+    if (row) return row;
 
-  let candidate = sendButton.parentElement;
-  let fallback = candidate;
-  while (candidate && candidate !== composer) {
-    if (!candidate.contains(prompt)) {
-      fallback = candidate;
-      if (candidate.querySelectorAll('button, [role=\"button\"]').length > 1) return candidate;
+    const sendButton = composer.querySelector(COMPOSER_SEND_SELECTOR);
+    const control = sendButton || composer.querySelector('button, [role="button"]');
+    let candidate = control?.parentElement;
+    let fallback = null;
+    while (candidate && candidate !== composer) {
+      if (!candidate.contains(prompt) && !candidate.closest('#patchwork-root')) {
+        fallback = candidate;
+        if (candidate.querySelectorAll('button, [role="button"]').length > 1) return candidate;
+      }
+      candidate = candidate.parentElement;
     }
-    candidate = candidate.parentElement;
+    if (fallback) return fallback;
   }
-  return fallback;
+  return null;
+}
+
+function collectPickerDiagnostics() {
+  const prompt = findComposer();
+  const ancestors = [];
+  let ancestor = prompt?.parentElement;
+  for (let depth = 0; ancestor && depth < 6; depth += 1, ancestor = ancestor.parentElement) {
+    ancestors.push({
+      tag: ancestor.tagName,
+      role: ancestor.getAttribute('role'),
+      surface: ancestor.matches(COMPOSER_SURFACE_SELECTOR),
+      actionRows: ancestor.querySelectorAll(COMPOSER_ACTION_ROW_SELECTOR).length,
+      buttons: ancestor.querySelectorAll('button, [role="button"]').length,
+    });
+    if (ancestor === document.body) break;
+  }
+  return {
+    kind: 'model-picker',
+    revision: PICKER_RUNTIME_REVISION,
+    promptFound: Boolean(prompt),
+    actionRowFound: Boolean(findComposerActionRow()),
+    nativeAnchors: findNativePickers().length,
+    installed: Boolean(pickerElement(PICKER_ID)?.isConnected),
+    ancestors,
+  };
 }
 
 function ensureComposerFallbackSlot(slot) {
@@ -434,32 +504,38 @@ function ensureComposerFallbackSlot(slot) {
 }
 
 function replaceNativePickers(scanLabels = true) {
+  for (const nativePicker of suppressedNativePickers) {
+    if (!nativePicker.isConnected) suppressedNativePickers.delete(nativePicker);
+  }
   const nativePickers = findNativePickers(scanLabels);
   const visible = nativePickers.find((candidate) => {
+    if (candidate.hasAttribute(NATIVE_HIDDEN_ATTRIBUTE)) return false;
     const bounds = candidate.getBoundingClientRect();
     return bounds.width > 0 && bounds.height > 0;
   }) || null;
 
-  let slot = document.getElementById(SLOT_ID);
+  let slot = pickerElement(SLOT_ID);
   for (const nativePicker of nativePickers) {
     if (!nativePicker.isConnected) continue;
-    if (nativePicker !== visible) {
-      nativePicker.remove();
-      continue;
+    if (nativePicker === visible) {
+      if (slot && slot.parentElement !== nativePicker.parentElement) {
+        slot.remove();
+        slot = null;
+      }
+      const nativeBounds = nativePicker.getBoundingClientRect();
+      if (!slot) {
+        slot = el(SLOT_TAG, { id: SLOT_ID });
+        nativePicker.parentElement.insertBefore(slot, nativePicker);
+      }
+      slot.dataset.nativeWidth = String(nativeBounds.width);
+      slot.dataset.nativeHeight = String(nativeBounds.height);
     }
-    if (slot && slot.parentElement !== nativePicker.parentElement) {
-      slot.remove();
-      slot = null;
+    // React still owns this node. Removing/replacing it causes removeChild or
+    // insertBefore failures when the composer changes after a response finishes.
+    if (!nativePicker.hasAttribute(NATIVE_HIDDEN_ATTRIBUTE)) {
+      nativePicker.setAttribute(NATIVE_HIDDEN_ATTRIBUTE, '');
+      suppressedNativePickers.add(nativePicker);
     }
-    const nativeBounds = nativePicker.getBoundingClientRect();
-    if (!slot) {
-      slot = el(SLOT_TAG, { id: SLOT_ID });
-      nativePicker.replaceWith(slot);
-    } else {
-      nativePicker.remove();
-    }
-    slot.dataset.nativeWidth = String(nativeBounds.width);
-    slot.dataset.nativeHeight = String(nativeBounds.height);
   }
 
   // Project conversations can omit ChatGPT's native model control. In that case
@@ -467,11 +543,11 @@ function replaceNativePickers(scanLabels = true) {
   // coordinates, so the picker remains attached to the composer as it moves.
   slot = ensureComposerFallbackSlot(slot);
   if (!slot?.isConnected) {
-    document.getElementById(PICKER_ID)?.remove();
+    pickerElement(PICKER_ID)?.remove();
     return null;
   }
 
-  let picker = document.getElementById(PICKER_ID);
+  let picker = pickerElement(PICKER_ID);
   if (!picker) {
     picker = buildPicker();
     persistSelection();
@@ -483,9 +559,9 @@ function replaceNativePickers(scanLabels = true) {
 }
 
 function installSuppressionStyle() {
-  const style = document.getElementById(SUPPRESSION_ID) || document.createElement('style');
+  const style = pickerElement(SUPPRESSION_ID) || document.createElement('style');
   style.id = SUPPRESSION_ID;
-  style.textContent = `${NATIVE_PICKER_SELECTOR} { visibility: hidden !important; pointer-events: none !important; }`;
+  style.textContent = `[${NATIVE_HIDDEN_ATTRIBUTE}] { display: none !important; }`;
   if (!style.parentElement) document.head.append(style);
   return style;
 }
@@ -503,8 +579,8 @@ function install({
     selection.taskId = taskId;
   }
   const previous = session;
-  const currentPicker = document.getElementById(PICKER_ID);
-  const currentSlot = document.getElementById(SLOT_ID);
+  const currentPicker = pickerElement(PICKER_ID);
+  const currentSlot = pickerElement(SLOT_ID);
   // Task submission updates the existing picker; rebuilding it used to remove
   // ChatGPT's already-replaced native control and then poll for up to four
   // seconds waiting for React to render another one.
@@ -554,8 +630,8 @@ function install({
     });
   }
   const outsideHandler = (event) => {
-    const current = document.getElementById(PICKER_ID);
-    const menu = document.getElementById(MENU_ID);
+    const current = pickerElement(PICKER_ID);
+    const menu = pickerElement(MENU_ID);
     if (event.target !== current && event.target !== menu) current?.__patchworkCloseMenu?.();
   };
   document.addEventListener('pointerdown', outsideHandler, true);
@@ -569,11 +645,13 @@ function install({
 }
 
 function uninstallDom() {
+  for (const nativePicker of suppressedNativePickers) nativePicker.removeAttribute(NATIVE_HIDDEN_ATTRIBUTE);
+  suppressedNativePickers.clear();
   themedHosts.clear();
-  document.getElementById(MENU_ID)?.remove();
-  document.getElementById(PICKER_ID)?.remove();
-  document.getElementById(SLOT_ID)?.remove();
-  document.getElementById(SUPPRESSION_ID)?.remove();
+  pickerElement(MENU_ID)?.remove();
+  pickerElement(PICKER_ID)?.remove();
+  pickerElement(SLOT_ID)?.remove();
+  pickerElement(SUPPRESSION_ID)?.remove();
 }
 
 // The picker normally stays for the whole session so ChatGPT's composer always
@@ -602,7 +680,10 @@ async function installWhenReady(options, attempts = 20, delayMilliseconds = 200)
     // eslint-disable-next-line no-await-in-loop
     await new Promise((resolve) => { setTimeout(resolve, delayMilliseconds); });
   }
-  throw new Error('Could not replace the model selector.');
+  const diagnostics = collectPickerDiagnostics();
+  const error = new Error(`The Patchwork model selector could not be mounted (${PICKER_RUNTIME_REVISION}; prompt: ${diagnostics.promptFound ? 'found' : 'missing'}, action row: ${diagnostics.actionRowFound ? 'found' : 'missing'}). Continuing with the saved selection through request interception; outgoing model verification is still required.`);
+  error.diagnostics = diagnostics;
+  throw error;
 }
 
 module.exports = {
@@ -611,10 +692,12 @@ module.exports = {
   NATIVE_PICKER_LABEL,
   NATIVE_PICKER_SELECTOR,
   PICKER_ID,
+  PICKER_RUNTIME_REVISION,
   SLOT_ID,
   SUPPRESSION_ID,
   applyChoice,
   compactModelLabel,
+  collectPickerDiagnostics,
   currentSelection,
   displayLabel,
   displayModel,

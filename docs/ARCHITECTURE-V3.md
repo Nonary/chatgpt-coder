@@ -73,9 +73,18 @@ so Patchwork's CSS and ChatGPT's CSS can never collide, and drives ChatGPT throu
 its own endpoints.
 
 The dock reserves room rather than covering the page: while it is open a CSSOM rule
-puts a `margin-right` of the dock's width on `<html>`, so ChatGPT reflows into the
-space that is left and nothing is clipped. Closing the dock removes it, and a header
-control switches to overlay for layouts where pushing is unwelcome.
+sets the body's width to the viewport width minus the measured dock width and
+uses its transform as the containing block for fixed page elements. The html root
+stays full-width so the dock is not subtracted twice. Closing the dock restores
+the page; a header control switches to overlay when pushing is unwelcome.
+The narrowed body uses `overflow: clip` on both axes, not `hidden`: focusing the
+composer can programmatically scroll a hidden-overflow body, shifting the app
+left by the dock width and leaving a blank strip. Conversation scrolling stays
+inside ChatGPT's own scroll containers.
+
+An agent rebuild/restart does not replace the JavaScript running in existing
+ChatGPT tabs. The update panel offers an explicit page reload after reconnecting;
+bookmarklet users must launch Patchwork again after that reload.
 
 Not everything Patchwork adds lives in the dock. The composer's model picker is
 deliberately part of ChatGPT's own UI, present for the whole session.
@@ -165,13 +174,19 @@ Everything that can be an API call is an API call:
   the same Markdown files are fetched by the userscript and attached directly to the
   existing ChatGPT conversation. This keeps reusable prompt text out of the handoff
   message and removes the old 12,000-character prompt limit.
-- **Model and reasoning effort** — Patchwork replaces ChatGPT's own model control in
-  the composer with a `patchwork-model-selector` offering GPT-5.6 Sol/Luna and
-  Auto/Instant/Low/Medium/High/Extra High. It is installed on boot and stays for the
+- **Model and reasoning effort** — Patchwork hides ChatGPT's own model control in
+  the composer with a `patchwork-model-selector` offering GPT-6 Astra/Sol/Luna and
+  GPT-5.6 Sol/Luna. Astra offers Standard/Extended; GPT-6 Sol offers
+  Auto/Instant/Low/Medium/High/Extra High, and GPT-6 Luna offers those modes except
+  Instant; GPT-5.6 Sol/Luna retain their existing effort choices. GPT-6 Sol maps
+  Auto to `gpt-6`, Instant to `gpt-6-instant`, and explicit thinking efforts to
+  `gpt-6-thinking`; GPT-6 Luna maps to `gpt-6-t-mini`. Saved selection keys remain
+  `gpt-6-sol` and `gpt-6-luna`, separate from outgoing model slugs.
+  It is installed on boot and stays for the
   whole session, so the composer offers it whether or not the dock is open; the
-  native control is hidden and swapped for an equally sized invisible slot so the
-  composer's layout does not reflow, and a MutationObserver plus a short interval
-  re-applies it through ChatGPT's re-renders. The choice is mirrored both ways with
+  native control remains React-owned and a same-sized slot hosts Patchwork's picker
+  so the composer's layout does not reflow. A MutationObserver re-applies the picker
+  through ChatGPT's re-renders. The choice is mirrored both ways with
   the dock's own model and reasoning controls and written back to
   `/backend-api/settings/user_last_used_model_config`.
 

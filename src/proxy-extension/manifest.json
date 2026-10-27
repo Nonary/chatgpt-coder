@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Patchwork ChatGPT Proxy Compatibility",
+  "version": "1.0.0",
+  "description": "Prevents malformed Brotli CDN responses from breaking ChatGPT behind enterprise proxies.",
+  "minimum_chrome_version": "111",
+  "permissions": [
+    "declarativeNetRequestWithHostAccess"
+  ],
+  "host_permissions": [
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "chatgpt_proxy_compatibility",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  }
+}

@@ -22,14 +22,22 @@ const LAYOUT_KEY = 'patchwork.dock-layout';
 // and fully reversed the moment the dock closes.
 const PAGE_LAYOUT_CSS = `
 html.patchwork-pushed {
+  width: 100% !important;
+  max-width: none !important;
+  margin-right: 0 !important;
   overflow-x: hidden !important;
 }
 html.patchwork-pushed > body {
-  width: calc(100% - var(--patchwork-dock-width, 0px)) !important;
-  max-width: calc(100% - var(--patchwork-dock-width, 0px)) !important;
+  width: var(--patchwork-page-width) !important;
+  max-width: var(--patchwork-page-width) !important;
   min-width: 0 !important;
-  margin-right: 0 !important;
-  overflow-x: hidden !important;
+  margin: 0 !important;
+  flex: none !important;
+  /* hidden still permits focus/scrollIntoView to scroll this containing block.
+     That shifts #root left by the dock width and leaves a blank strip. clip
+     prevents scrolling entirely; ChatGPT's inner conversation still scrolls.
+     Set BOTH axes: clip + auto on the other axis computes back to hidden. */
+  overflow: clip !important;
   transform: translateZ(0) !important;
   transform-origin: top left !important;
 }
@@ -135,6 +143,8 @@ class Shell {
     this.setLayoutMode(readStorage(LAYOUT_KEY, 'push'));
     this.applyWidth(Number.parseInt(readStorage(WIDTH_KEY, '460'), 10) || 460);
     this.installResize();
+    this.onWindowResize = () => this.applyPageLayout();
+    window.addEventListener('resize', this.onWindowResize);
     this.syncTheme();
     if (readStorage(OPEN_KEY, 'true') === 'true') this.open();
   }
@@ -150,6 +160,8 @@ class Shell {
     const pushed = this.layoutMode === 'push' && !this.dock.hidden;
     const width = pushed ? Math.round(this.dock.getBoundingClientRect().width) : 0;
     root.style.setProperty('--patchwork-dock-width', `${width}px`);
+    // Use the viewport exactly once, even if ChatGPT constrains the root or body.
+    root.style.setProperty('--patchwork-page-width', `${Math.max(0, window.innerWidth - width)}px`);
     root.classList.toggle('patchwork-pushed', pushed);
     if (pushed) requestAnimationFrame(() => this.reportPushEffect(width));
   }
@@ -405,10 +417,12 @@ class Shell {
   }
 
   destroy() {
+    window.removeEventListener('resize', this.onWindowResize);
     this.stopEventBoundary?.();
     this.stopThemeWatch?.();
     document.documentElement.classList.remove('patchwork-pushed');
     document.documentElement.style.removeProperty('--patchwork-dock-width');
+    document.documentElement.style.removeProperty('--patchwork-page-width');
     document.adoptedStyleSheets = document.adoptedStyleSheets.filter((sheet) => sheet !== this.pageSheet);
     this.host.remove();
   }

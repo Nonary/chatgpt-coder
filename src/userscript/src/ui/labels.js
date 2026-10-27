@@ -1,6 +1,8 @@
 const MODEL_LABELS = {
   astra: 'GPT-6 Astra',
   default: 'Default',
+  'gpt-6-sol': 'GPT-6 Sol',
+  'gpt-6-luna': 'GPT-6 Luna',
   sol: 'GPT-5.6 Sol',
   luna: 'GPT-5.6 Luna',
 };

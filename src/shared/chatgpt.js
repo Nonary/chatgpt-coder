@@ -14,6 +14,19 @@ const TASK_MODEL_PICKER_OPTIONS = {
     thinkingSlug: 'gpt-6-pro',
     reasoningModes: ['standard', 'extended'],
   },
+  'gpt-6-sol': {
+    label: 'GPT-6 Sol',
+    defaultSlug: 'gpt-6',
+    instantSlug: 'gpt-6-instant',
+    thinkingSlug: 'gpt-6-thinking',
+    reasoningModes: ['default', 'instant', 'low', 'medium', 'high', 'extra-high'],
+  },
+  'gpt-6-luna': {
+    label: 'GPT-6 Luna',
+    defaultSlug: 'gpt-6-t-mini',
+    thinkingSlug: 'gpt-6-t-mini',
+    reasoningModes: ['default', 'low', 'medium', 'high', 'extra-high'],
+  },
   sol: {
     label: 'GPT-5.6 Sol',
     defaultSlug: 'gpt-5-6',

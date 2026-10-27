@@ -18,6 +18,7 @@ const {
 
 const MAX_SUBMISSION_RETRIES = 2;
 const COMPLETION_RETRY_DELAYS = [500, 1500, 4000, 10000];
+const TASK_REFRESH_MILLISECONDS = 15_000;
 
 function toFile(buffer, name, type) {
   return new File([buffer], name, { type: type || 'application/octet-stream' });
@@ -63,6 +64,7 @@ class Driver {
     this.stopConversationTitleWatch = null;
     this.stopSocketWatch = null;
     this.reconcileRetryTimer = null;
+    this.taskRefreshTimer = null;
     this.seenTaskResultFiles = new Map();
     this.pendingTaskResultFiles = new Map();
   }
@@ -77,6 +79,8 @@ class Driver {
     this.stopSocketWatch = null;
     clearTimeout(this.reconcileRetryTimer);
     this.reconcileRetryTimer = null;
+    clearTimeout(this.taskRefreshTimer);
+    this.taskRefreshTimer = null;
   }
 
   forgetTask(taskId) {
@@ -106,6 +110,9 @@ class Driver {
       }
     }
     await this.api.taskFailed(task.taskId, lastError.message).catch(() => {});
+    if (lastError.diagnostics && typeof this.api.post === 'function') {
+      this.api.post('/v1/diagnostics', lastError.diagnostics).catch(() => {});
+    }
     navigate.forgetPendingNavigation();
     this.stop();
     if (this.activeTaskId === task.taskId) this.activeTaskId = null;
@@ -140,6 +147,9 @@ class Driver {
       keepSelection: true,
     }).catch((error) => {
       this.report({ type: 'automation-progress', taskId: task.taskId, message: error.message });
+      if (error.diagnostics && typeof this.api.post === 'function') {
+        this.api.post('/v1/diagnostics', error.diagnostics).catch(() => {});
+      }
     });
 
     const enforcement = beginEnforcement({
@@ -169,6 +179,7 @@ class Driver {
       await composer.clickSend({
         isConversationOpen: () => Boolean(conversationIdFromRouteUrl(location.href)),
         isSubmissionObserved: () => enforcement.isSettled(),
+        attachmentFilename: zipName,
       });
       const routeConfirmation = navigate.waitForConversationUrl().then(async (conversationUrl) => {
         if (!conversationUrl) return new Promise(() => {});
@@ -196,7 +207,7 @@ class Driver {
       this.report({
         type: 'task-request-unverified',
         taskId: task.taskId,
-        message: 'The conversation opened, but the outgoing request could not be inspected. Continuing to monitor the task result.',
+        message: 'The conversation opened, but the outgoing request could not be inspected. The requested model and reasoning settings are unverified; ChatGPT may have used its native selection. Continuing to monitor the task result.',
       });
     } else {
       this.report({
@@ -262,6 +273,9 @@ class Driver {
         keepSelection: true,
       }).catch((error) => {
         this.report({ type: 'automation-progress', taskId: task.taskId, message: error.message });
+        if (error.diagnostics && typeof this.api.post === 'function') {
+          this.api.post('/v1/diagnostics', error.diagnostics).catch(() => {});
+        }
       });
 
       enforcement = beginEnforcement({
@@ -536,7 +550,10 @@ class Driver {
       const result = await this.api.taskChatStatus(task.taskId, { status, conversationId }).catch(() => null);
       statusTask = result?.task || statusTask;
     }
-    const turn = activeFollowUp(statusTask);
+    // Completing a turn clears activeTurnId on the agent's copy. Preserve the
+    // mode of the turn we just reconciled so an Agent follow-up to an Ask task
+    // still imports its result instead of taking the answer-only path.
+    const turn = activeFollowUp(statusTask) || priorTurn;
     if (priorTurn?.mode === 'ask') {
       if (!status || ['streaming'].includes(status)) return statusTask;
       this.activeTaskId = null;
@@ -681,6 +698,8 @@ class Driver {
       this.stopSocketWatch = null;
       clearTimeout(this.reconcileRetryTimer);
       this.reconcileRetryTimer = null;
+      clearTimeout(this.taskRefreshTimer);
+      this.taskRefreshTimer = null;
       this.activeTaskId = null;
     };
 
@@ -740,6 +759,19 @@ class Driver {
       if (rearmDom && generation === this.watchGeneration && this.canWatchTask(currentTask)) arm();
     };
 
+    // Socket messages and DOM mutations can both be missed (for example, when
+    // ChatGPT finishes in a background tab). Keep an authoritative, low-rate
+    // refresh alive until the task is actually imported or no longer watchable.
+    const scheduleTaskRefresh = () => {
+      if (generation !== this.watchGeneration || !this.canWatchTask(currentTask)) return;
+      this.taskRefreshTimer = setTimeout(async () => {
+        this.taskRefreshTimer = null;
+        await reconcile();
+        scheduleTaskRefresh();
+      }, TASK_REFRESH_MILLISECONDS);
+    };
+    scheduleTaskRefresh();
+
     const finish = () => reconcile({ knownStatus: 'completed', rearmDom: true });
 
     const handleResult = async (file) => {
@@ -768,9 +800,8 @@ class Driver {
       if (complete) finish();
     });
     if (recovery) {
-      // Reconcile once before attaching the DOM observer. WebSocket invalidations
-      // and bounded completion retries then keep the task converging without a
-      // recurring ChatGPT API poll loop.
+      // Reconcile immediately before attaching the DOM observer. The periodic
+      // fallback keeps recovery converging if push invalidations are missed.
       this.reconcileTask(currentTask).then((updated) => {
         if (updated) currentTask = updated;
         if (!this.canWatchTask(currentTask)) {

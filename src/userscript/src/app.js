@@ -470,9 +470,16 @@ class App {
           app.shell.setStatus('Restarting agent…');
           app.shell.setUpdateNotice({ message: 'Rebuild complete. Waiting for Patchwork to restart…' });
           await app.waitForRevision(result.revision);
-          app.shell.setUpdateNotice(null);
+          // Reconnecting updates the agent, not the JavaScript already running
+          // in this tab. Hot replacement would leave old observers/interceptors
+          // alive, so explicitly activate the rebuilt runtime with a page reload.
+          app.shell.setUpdateNotice({
+            message: 'Agent rebuilt and reconnected. Reload ChatGPT to load the rebuilt Patchwork runtime. If you use the bookmarklet, click Patchwork again after reloading.',
+            actionLabel: 'Reload ChatGPT',
+            onAction: () => window.location.reload(),
+          });
           app.shell.setStatus(`Connected · ${app.transport.kind}`);
-          app.toast('Patchwork updated and reconnected.');
+          app.toast('Agent updated. Reload ChatGPT to activate the new Patchwork runtime.');
         } catch (error) {
           app.toast(error.message, true);
           await app.checkForUpdate();
@@ -1121,6 +1128,7 @@ class App {
   // boot and stays whether or not Patchwork is open.
   installComposerPicker() {
     const { composer } = this.store.state;
+    this.store.addActivity(`Loaded model selector runtime: ${modelPicker.PICKER_RUNTIME_REVISION}.`);
     modelPicker.install({
       model: composer.model,
       reasoningMode: composer.reasoningMode,

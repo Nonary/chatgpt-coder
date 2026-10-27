@@ -7,8 +7,9 @@
   "type": "commonjs",
   "scripts": {
     "agent": "node src/agent/cli.js",
+    "build:proxy-extension": "node scripts/build-proxy-extension.js",
     "build:userscript": "node src/userscript/build.js",
-    "build": "node src/userscript/build.js",
+    "build": "node src/userscript/build.js && node scripts/build-proxy-extension.js",
     "start": "node src/userscript/build.js && node src/agent/cli.js",
     "test": "node --test",
     "check": "node scripts/check.js"

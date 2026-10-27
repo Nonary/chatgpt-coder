@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
-test('the userscript monitors generation without recurring ChatGPT API polling', () => {
+test('the userscript monitors generation with a periodic task refresh fallback', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'userscript', 'src', 'driver.js'), 'utf8');
 
   assert.doesNotMatch(source, /setInterval\s*\(/);
@@ -13,13 +13,15 @@ test('the userscript monitors generation without recurring ChatGPT API polling',
   assert.match(source, /observeConversation/);
   assert.match(source, /observeConversationUpdates/);
   assert.match(source, /COMPLETION_RETRY_DELAYS/);
+  assert.match(source, /TASK_REFRESH_MILLISECONDS/);
+  assert.match(source, /scheduleTaskRefresh\(\)/);
   assert.match(source, /knownStatus: 'completed'/);
   assert.match(source, /taskChatStatus/);
   assert.match(source, /observeConversationTitle/);
   assert.match(source, /taskTitle/);
   assert.match(source, /initialTitle: currentTitle/);
   assert.doesNotMatch(source, /if \(currentTitle\) return;/);
-  assert.match(source, /Reconcile once before attaching the DOM observer/);
+  assert.match(source, /Reconcile immediately before attaching the DOM observer/);
   assert.match(source, /push invalidation channel/);
   assert.match(source, /seenTaskResultFiles/);
   assert.match(source, /latestTaskResultFile/);
@@ -153,6 +155,80 @@ test('completed tasks remain watchable while result metadata is still propagatin
 
   assert.equal(updated, completed, 'the completed status must survive until a later bounded retry finds the file');
   assert.equal(driver.canWatchTask(updated), true);
+});
+
+test('Agent follow-up on an Ask task imports after completion clears activeTurnId', async () => {
+  const { Driver } = require('../src/userscript/src/driver');
+  const task = {
+    taskId: 'ask-to-agent', state: 'applied', answerOnly: true,
+    conversationId: '4a3c8e79-7e2b-4b8f-8e6f-1e4b6a8c2d33',
+    activeTurnId: 'agent-turn',
+    turns: [{ id: 'agent-turn', mode: 'agent', state: 'submitted' }],
+  };
+  const completed = {
+    ...task, activeTurnId: null, chatStatus: 'completed',
+    turns: [{ ...task.turns[0], state: 'completed' }],
+  };
+  const imported = { ...completed, result: { status: 'completed' } };
+  const calls = [];
+  const driver = new Driver({ api: { taskChatStatus: async () => ({ task: completed }) } });
+  driver.ingestTaskResult = async (received, conversationId) => {
+    calls.push([received, conversationId]);
+    return imported;
+  };
+  const updated = await driver.reconcileTask(task, {
+    knownStatus: 'completed', record: { mapping: {} },
+  });
+  assert.equal(updated, imported);
+  assert.deepEqual(calls, [[completed, task.conversationId]]);
+});
+
+test('watcher refreshes a completed task without socket or DOM notification', async () => {
+  const { Driver } = require('../src/userscript/src/driver');
+  const resultScan = require('../src/userscript/src/chatgpt/result-scan');
+  const socketUpdates = require('../src/userscript/src/chatgpt/websocket');
+  const previous = {
+    setTimeout: global.setTimeout, clearTimeout: global.clearTimeout,
+    observeConversation: resultScan.observeConversation,
+    observeConversationUpdates: socketUpdates.observeConversationUpdates,
+  };
+  const timers = new Map();
+  let nextId = 0;
+  let watched = 0;
+  const task = {
+    taskId: 'missed-push', state: 'submitted', answerOnly: false,
+    conversationId: '4a3c8e79-7e2b-4b8f-8e6f-1e4b6a8c2d33',
+  };
+  const driver = new Driver({ api: {} });
+  driver.watchConversationTitle = () => {};
+  driver.reconcileTask = async () => {
+    watched += 1;
+    return { ...task, state: 'applied', chatStatus: 'completed' };
+  };
+  global.setTimeout = (callback, delay) => {
+    const id = ++nextId;
+    timers.set(id, { callback, delay });
+    return id;
+  };
+  global.clearTimeout = (id) => timers.delete(id);
+  resultScan.observeConversation = () => () => {};
+  socketUpdates.observeConversationUpdates = () => () => {};
+  try {
+    driver.watchTask(task);
+    const [timerId, timer] = [...timers.entries()].find(([, { delay }]) => delay === 15_000) || [];
+    assert.ok(timer, 'a task refresh must be scheduled');
+    timers.delete(timerId); // One-shot timers remove themselves before invoking the callback.
+    await timer.callback();
+    assert.equal(watched, 1);
+    assert.equal(driver.activeTaskId, null);
+    assert.equal(timers.size, 0, 'a completed task must not schedule further refreshes');
+  } finally {
+    driver.stop();
+    global.setTimeout = previous.setTimeout;
+    global.clearTimeout = previous.clearTimeout;
+    resultScan.observeConversation = previous.observeConversation;
+    socketUpdates.observeConversationUpdates = previous.observeConversationUpdates;
+  }
 });
 
 test('follow-up result freshness is anchored to the saved turn timestamp', () => {
@@ -357,6 +433,37 @@ test('a failed submission clears the driver active task so Source Control cannot
   await assert.rejects(() => driver.submitTask(task), failed);
   assert.deepEqual(calls, [['failed-summary', 'Send failed.']]);
   assert.equal(driver.activeTaskId, null);
+});
+
+test('a definite pre-send failure retries in a fresh composer', async () => {
+  const { Driver } = require('../src/userscript/src/driver');
+  const navigation = require('../src/userscript/src/chatgpt/navigate');
+  const originalOpenFreshChat = navigation.openFreshChat;
+  const calls = [];
+  const retry = new Error('ChatGPT kept Send disabled. No submission occurred.');
+  retry.retrySubmission = true;
+  const driver = new Driver({
+    api: { taskFailed: async (...args) => calls.push(['failed', ...args]) },
+    report: (event) => calls.push(['event', event.type]),
+  });
+  driver.submitTaskOnce = async (_task, { attempt }) => {
+    calls.push(['attempt', attempt]);
+    if (attempt === 0) throw retry;
+    return { taskId: 'task-retry', state: 'submitted' };
+  };
+  navigation.openFreshChat = async (_project, options) => calls.push(['fresh-chat', options.taskId]);
+  try {
+    const result = await driver.submitTask({ taskId: 'task-retry' });
+    assert.deepEqual(result, { taskId: 'task-retry', state: 'submitted' });
+    assert.deepEqual(calls, [
+      ['attempt', 0],
+      ['event', 'automation-retry'],
+      ['fresh-chat', 'task-retry'],
+      ['attempt', 1],
+    ]);
+  } finally {
+    navigation.openFreshChat = originalOpenFreshChat;
+  }
 });
 
 test('the cloned send stream signals generation completion', async () => {

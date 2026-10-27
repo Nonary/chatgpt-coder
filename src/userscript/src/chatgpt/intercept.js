@@ -5,6 +5,8 @@ const {
 
 const CONVERSATION_PATH = '/backend-api/f/conversation';
 const PREPARE_PATH = '/backend-api/f/conversation/prepare';
+const LEGACY_CONVERSATION_PATH = '/backend-api/conversation';
+const LEGACY_PREPARE_PATH = '/backend-api/conversation/prepare';
 const FILES_PATH = '/backend-api/files';
 const PROCESS_UPLOAD_PATH = '/backend-api/files/process_upload_stream';
 
@@ -159,8 +161,8 @@ function installInterceptor() {
   window.fetch = async function patchworkFetch(input, init) {
     const path = pathOf(input);
     const method = methodOf(input, init);
-    const isConversation = path === CONVERSATION_PATH;
-    const isPrepare = path === PREPARE_PATH;
+    const isConversation = path === CONVERSATION_PATH || path === LEGACY_CONVERSATION_PATH;
+    const isPrepare = path === PREPARE_PATH || path === LEGACY_PREPARE_PATH;
     const isFileCreate = path === FILES_PATH;
     const isFileProcess = path === PROCESS_UPLOAD_PATH;
     const active = activeEnforcement();

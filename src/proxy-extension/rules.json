@@ -1,0 +1,22 @@
+[
+  {
+    "id": 1,
+    "priority": 100,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "accept-encoding",
+          "operation": "set",
+          "value": "identity"
+        }
+      ]
+    },
+    "condition": {
+      "regexFilter": "^https://(chatgpt\\.com|chat\\.openai\\.com)/cdn/assets/385910\\.[^/]+\\.js",
+      "resourceTypes": [
+        "script"
+      ]
+    }
+  }
+]

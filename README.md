@@ -49,6 +49,27 @@ Then open <http://127.0.0.1:8787/install> and pick one:
 bundle. Keep the agent running while you use Patchwork — every Git and filesystem
 operation goes through it.
 
+If task creation reports `Unsupported ChatGPT model: gpt-6-luna` or
+`gpt-6-sol`, restart the local agent from this checkout, then reload ChatGPT.
+Rebuilding or reloading the userscript alone does not refresh the model catalog
+already loaded in a running Node agent. Stop that agent and run `pnpm start` to
+rebuild the userscript and start an agent with the current catalog.
+
+### Enterprise proxy compatibility
+
+If Chrome reports `net::ERR_INVALID_CHUNKED_ENCODING 200 (OK)` for a
+`https://chatgpt.com/cdn/assets/*.js` request, the failure occurs before a
+userscript can intercept the parser-created request. Build and load the included
+Manifest V3 extension instead:
+
+```sh
+pnpm build:proxy-extension
+```
+
+Then open `chrome://extensions`, enable Developer mode, choose **Load unpacked**,
+and select `dist/chatgpt-proxy-compatibility`. The extension applies a static
+request-header rule that disables Brotli only for ChatGPT CDN scripts.
+
 Patchwork checks its own Git upstream when the dock starts and every 30 minutes.
 When the checked-out branch is behind, the dock offers **Update**. An automatic
 update requires a clean, non-diverged checkout; it fast-forwards to the configured
@@ -73,10 +94,15 @@ radii, and type scale — and follows whichever theme ChatGPT is currently showi
 reads as one of the page's own surfaces rather than as something bolted on.
 
 Patchwork also replaces ChatGPT's model control in the composer with a **Sol · Auto**
-picker, drawn to match ChatGPT's own menus in both themes, offering GPT-6 Astra and GPT-5.6 Sol/Luna.
-Astra uses the Pro model with Standard or Extended thinking; Sol supports Auto/Instant/Low/Medium/High/Extra High/Pro, and Luna supports those options except Pro. That picker is part of the page, not the dock — it is there whether Patchwork is
+picker, drawn to match ChatGPT's own menus in both themes, offering GPT-6 Astra, GPT-6 Sol/Luna, and GPT-5.6 Sol/Luna.
+Astra uses the Pro model with Standard or Extended thinking; GPT-6 Sol supports Auto/Instant/Low/Medium/High/Extra High, and GPT-6 Luna supports those options except Instant; GPT-5.6 Sol supports Auto/Instant/Low/Medium/High/Extra High/Pro, and GPT-5.6 Luna supports those options except Pro. That picker is part of the page, not the dock — it is there whether Patchwork is
 open or closed, works for ordinary chats, and whatever it shows when you press Send is
 what the request is sent with.
+
+GPT-6 Sol sends ChatGPT's native `gpt-6` slug for Auto, `gpt-6-instant` for
+Instant, and `gpt-6-thinking` for explicit thinking efforts. GPT-6 Luna sends
+`gpt-6-t-mini`. The saved `gpt-6-sol` and `gpt-6-luna` selection keys are
+Patchwork labels, not outgoing ChatGPT model identifiers.
 
 ## Workflow
 

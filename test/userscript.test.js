@@ -20,6 +20,32 @@ const { element, installDocument, text } = require('./helpers/dom-stub');
 const chatgptApi = require('../src/userscript/src/chatgpt/api');
 const { Driver } = require('../src/userscript/src/driver');
 
+test('agent model rejections explain a stale catalog only for models the userscript supports', async () => {
+  const { AgentError, Api } = require('../src/userscript/src/api');
+  for (const model of ['gpt-6-luna', 'gpt-6-sol', 'gemini']) {
+    const message = `Unsupported ChatGPT model: ${model}`;
+    const api = new Api({
+      request: async () => ({ status: 400, text: JSON.stringify({ error: message }) }),
+    });
+    await assert.rejects(api.post('/v1/tasks', { model }), (error) => {
+      assert.ok(error instanceof AgentError);
+      assert.equal(error.status, 400);
+      if (model === 'gemini') assert.equal(error.message, message);
+      else {
+        assert.ok(error.message.startsWith(message));
+        assert.match(error.message, /Restart the local Patchwork agent/);
+      }
+      return true;
+    });
+  }
+  const api = new Api({
+    request: async () => ({ status: 400, text: JSON.stringify({ error: 'Unsupported ChatGPT reasoning mode: ludicrous' }) }),
+  });
+  await assert.rejects(api.post('/v1/tasks', {}), {
+    message: 'Unsupported ChatGPT reasoning mode: ludicrous',
+  });
+});
+
 test('failed result ingestion leaves the same generated file retryable', async (context) => {
   const originalDownloadFileText = chatgptApi.downloadFileText;
   context.after(() => {
@@ -396,6 +422,17 @@ test('task request configuration maps models and reasoning to ChatGPT slugs', ()
   assert.deepEqual(taskRequestConfiguration('luna', 'medium'), {
     model: 'luna', reasoningMode: 'medium', modelSlug: 'gpt-5-6-t-mini', thinkingEffort: 'standard',
   });
+  assert.deepEqual(taskRequestConfiguration('gpt-6-sol', 'high'), {
+    model: 'gpt-6-sol', reasoningMode: 'high', modelSlug: 'gpt-6-thinking', thinkingEffort: 'extended',
+  });
+  assert.deepEqual(taskRequestConfiguration('gpt-6-sol', 'instant'), {
+    model: 'gpt-6-sol', reasoningMode: 'instant', modelSlug: 'gpt-6-instant', thinkingEffort: null,
+  });
+  assert.deepEqual(taskRequestConfiguration('gpt-6-luna', 'extra-high'), {
+    model: 'gpt-6-luna', reasoningMode: 'extra-high', modelSlug: 'gpt-6-t-mini', thinkingEffort: 'max',
+  });
+  assert.equal(taskRequestConfiguration('gpt-6-sol', 'default').modelSlug, 'gpt-6');
+  assert.equal(taskRequestConfiguration('gpt-6-luna', 'default').modelSlug, 'gpt-6-t-mini');
   assert.equal(taskRequestConfiguration('default', 'default').modelSlug, 'gpt-5-6');
   assert.throws(() => taskRequestConfiguration('luna', 'pro'), /Unsupported ChatGPT reasoning mode for luna/);
   assert.throws(() => taskRequestConfiguration('gemini', 'high'), /Unsupported ChatGPT model/);
@@ -426,6 +463,48 @@ test('Astra sends the Pro slug with Standard or Extended thinking', () => {
   }
   picker.applyChoice('model:luna', current);
   assert.deepEqual(current, { model: 'luna', reasoningMode: 'default' });
+});
+
+test('GPT-6 Sol and Luna map every picker choice to native ChatGPT request slugs', () => {
+  const picker = require('../src/userscript/src/chatgpt/model-picker');
+  for (const [model, label, defaultSlug, thinkingSlug] of [
+    ['gpt-6-sol', 'Sol', 'gpt-6', 'gpt-6-thinking'],
+    ['gpt-6-luna', 'Luna', 'gpt-6-t-mini', 'gpt-6-t-mini'],
+  ]) {
+    const current = { model: 'sol', reasoningMode: 'pro' };
+    picker.applyChoice(`model:${model}`, current);
+    assert.deepEqual(current, { model, reasoningMode: 'default' });
+    assert.equal(picker.displayLabel({ model, reasoningMode: 'high' }), `${label} · High`);
+    assert.equal(picker.isChecked(`model:${model}`, current), true);
+    const reasoningChoices = picker.menuItems(current).filter((item) => item.choice?.startsWith('reasoning:'))
+      .map((item) => item.choice);
+    assert.deepEqual(reasoningChoices, model === 'gpt-6-sol'
+      ? ['reasoning:default', 'reasoning:instant', 'reasoning:low', 'reasoning:medium', 'reasoning:high', 'reasoning:extra-high']
+      : ['reasoning:default', 'reasoning:low', 'reasoning:medium', 'reasoning:high', 'reasoning:extra-high']);
+    const configurations = [
+      ['default', defaultSlug, null],
+      ['low', thinkingSlug, 'min'],
+      ['medium', thinkingSlug, 'standard'],
+      ['high', thinkingSlug, 'extended'],
+      ['extra-high', thinkingSlug, 'max'],
+    ];
+    if (model === 'gpt-6-sol') configurations.push(['instant', 'gpt-6-instant', null]);
+    for (const [reasoningMode, modelSlug, thinkingEffort] of configurations) {
+      picker.applyChoice(`reasoning:${reasoningMode}`, current);
+      assert.deepEqual(current, { model, reasoningMode });
+      assert.equal(picker.selectedSlug(current), modelSlug);
+      const configuration = taskRequestConfiguration(model, reasoningMode);
+      assert.deepEqual(configuration, { model, reasoningMode, modelSlug, thinkingEffort });
+      const rewritten = rewriteConversationRequestBody(
+        JSON.stringify({ model: 'gpt-5-6', thinking_effort: 'max', messages: [] }), configuration,
+      );
+      const payload = JSON.parse(rewritten.text);
+      assert.equal(payload.model, modelSlug);
+      assert.equal(payload.thinking_effort, thinkingEffort || undefined);
+      assert.equal(rewritten.model, modelSlug);
+      assert.equal(rewritten.thinkingEffort, thinkingEffort);
+    }
+  }
 });
 
 test('the fetch interceptor rewrites the outgoing conversation body in place', () => {
@@ -563,6 +642,128 @@ test('request-limit notices are dismissed but ordinary ChatGPT dialogs are not',
   }
 });
 
+test('prompt, upload and Send target the visible composer rather than a retained hidden conversation', async () => {
+  const composer = require('../src/userscript/src/chatgpt/composer');
+  const filename = 'chatgpt-ide-task-active.zip';
+  const stalePrompt = element('div', { id: 'prompt-textarea', contenteditable: 'true', role: 'textbox' });
+  const staleInput = element('input', { type: 'file', multiple: '', 'aria-label': 'Attach files' });
+  staleInput.files = [{ name: filename }];
+  const staleSend = element('button', { 'data-testid': 'send-button' });
+  const staleStop = element('button', { 'data-testid': 'stop-button' });
+  const staleChip = element('div', { 'data-testid': 'file-attachment' }, [text('span', filename)]);
+  const staleForm = element('form', { 'data-chatgpt-composer': '' }, [
+    stalePrompt, staleInput, staleSend, staleStop, staleChip,
+  ]);
+  // The form and editor themselves can report ordinary styles/bounds. It is
+  // the display:contents ancestor that hides ChatGPT's retained thread.
+  const hiddenThread = element('div', {}, [staleForm]);
+  hiddenThread.styles = { display: 'none', visibility: 'visible' };
+  const activePrompt = element('div', { contenteditable: 'true', role: 'textbox', 'data-composer-markdown': '' });
+  const activeInput = element('input', { type: 'file', multiple: '', 'aria-label': 'Attach files' });
+  activeInput.styles = { display: 'none', visibility: 'visible' };
+  activeInput.bounds = { width: 0, height: 0 };
+  const activeSend = element('button', { 'data-testid': 'send-button' });
+  const activeMediaInput = element('input', { type: 'file', multiple: '', accept: 'image/*,video/*' });
+  const activePhotoInput = element('input', { type: 'file', multiple: '', accept: 'image/*' });
+  const activeForm = element('form', { 'data-chatgpt-composer': '' }, [
+    activePrompt, activeMediaInput, activePhotoInput, activeInput, activeSend,
+  ]);
+  const dockSend = text('button', 'Send');
+  const root = element('body', {}, [hiddenThread, element('div', { id: 'patchwork-root' }, [dockSend]), activeForm]);
+  const restore = installDocument(root);
+  const previous = {
+    window: global.window, InputEvent: global.InputEvent, DataTransfer: global.DataTransfer,
+    HTMLTextAreaElement: global.HTMLTextAreaElement, HTMLInputElement: global.HTMLInputElement,
+  };
+  let selected = null;
+  activePrompt.focus = () => {};
+  root.createRange = () => ({ selectNodeContents(node) { selected = node; } });
+  root.execCommand = (_command, _showUi, value) => { selected.textContent = value; return true; };
+  global.window = { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) };
+  global.InputEvent = class { constructor(type) { this.type = type; } };
+  global.HTMLTextAreaElement = class {};
+  global.HTMLInputElement = class {};
+  global.DataTransfer = class {
+    constructor() {
+      this.files = [];
+      this.items = { add: (file) => this.files.push(file) };
+    }
+  };
+  try {
+    assert.equal(composer.findComposer(), activePrompt);
+    await composer.setPrompt('Read the attached task package.');
+    assert.equal(activePrompt.textContent, 'Read the attached task package.');
+    assert.equal(stalePrompt.textContent, '');
+    assert.equal(composer.findFileInput(), activeInput, 'the active input is intentionally hidden');
+    assert.equal(composer.attachmentStatus(filename).attached, false, 'the hidden thread chip is not upload confirmation');
+    assert.equal(composer.attachmentStatus(filename).selectedByInput, false);
+    assert.equal(composer.redispatchSelection(filename), false, 'do not repeat a stale form upload');
+    const file = { name: filename };
+    assert.equal(await composer.attachFile(file), activeInput);
+    assert.deepEqual(activeInput.files, [file]);
+    assert.deepEqual(activeInput.events, ['input', 'change']);
+    assert.deepEqual(activeMediaInput.events, [], 'ZIP uploads must not use the photo/video input');
+    assert.deepEqual(activePhotoInput.events, []);
+    assert.deepEqual(staleInput.events, []);
+    activeForm.append(element('div', { 'data-testid': 'file-attachment' }, [text('span', filename)]));
+    assert.equal(composer.attachmentStatus(filename).attached, true);
+    assert.deepEqual(composer.sendButtonState(true), { found: true, enabled: true, submitted: false, clicked: true });
+    assert.equal(activeSend.clicks, 1);
+    assert.equal(staleSend.clicks, 0);
+    assert.equal(staleStop.clicks, 0);
+    assert.equal(dockSend.clicks, 0);
+  } finally {
+    restore();
+    Object.assign(global, previous);
+  }
+});
+
+test('upload and Send stay scoped to the active form even when unrelated controls are visible', () => {
+  const composer = require('../src/userscript/src/chatgpt/composer');
+  const filename = 'chatgpt-ide-task-other.zip';
+  const unrelatedInput = element('input', { type: 'file', multiple: '' });
+  const unrelatedSend = element('button', { 'data-testid': 'send-button' });
+  const unrelatedStop = element('button', { 'data-testid': 'stop-button' });
+  const unrelatedChip = element('div', { 'data-testid': 'file-attachment' }, [text('span', filename)]);
+  const prompt = element('div', { contenteditable: 'true', role: 'textbox' });
+  const activeInput = element('input', { type: 'file', multiple: '' });
+  const activeSend = element('button', { 'data-testid': 'send-button' });
+  activeSend.disabled = true;
+  const restore = installDocument(element('body', {}, [
+    unrelatedInput, unrelatedSend, unrelatedStop, unrelatedChip,
+    element('form', {}, [prompt, activeInput, activeSend]),
+  ]));
+  try {
+    assert.equal(composer.findFileInput(), activeInput);
+    assert.equal(composer.attachmentStatus(filename).attached, false);
+    assert.deepEqual(composer.sendButtonState(true), { found: true, enabled: false, submitted: false, clicked: false });
+    assert.equal(unrelatedSend.clicks, 0);
+  } finally {
+    restore();
+  }
+});
+
+test('composer discovery rejects zero-size, hidden and dock editors across shadow hosts', () => {
+  const composer = require('../src/userscript/src/chatgpt/composer');
+  const zeroSize = element('div', { id: 'prompt-textarea' });
+  zeroSize.bounds = { width: 0, height: 0 };
+  const hiddenHost = element('div', { hidden: '' });
+  hiddenHost.attachShadow().append(element('div', { id: 'prompt-textarea' }));
+  hiddenHost.shadowRoot.host = hiddenHost;
+  const dock = element('div', { id: 'patchwork-root' });
+  dock.attachShadow().append(element('div', { id: 'prompt-textarea' }));
+  dock.shadowRoot.host = dock;
+  const active = element('div', { contenteditable: 'true', role: 'textbox' });
+  const restore = installDocument(element('body', {}, [zeroSize, hiddenHost, dock, active]));
+  try {
+    assert.equal(composer.findComposer(), active);
+    active.styles.visibility = 'hidden';
+    assert.equal(composer.findComposer(), null);
+  } finally {
+    restore();
+  }
+});
+
 test('attachment confirmation waits for the upload chip and reports busy processing', () => {
   const composer = require('../src/userscript/src/chatgpt/composer');
   const filename = 'chatgpt-ide-task-3f2b7f68.zip';
@@ -601,6 +802,42 @@ test('attachment confirmation waits for the upload chip and reports busy process
       (({ attached, busy }) => ({ attached, busy }))(composer.attachmentStatus(filename)),
       { attached: true, busy: false },
     );
+  } finally {
+    restore();
+  }
+});
+
+test('attachment status ignores unrelated processing outside the matching ZIP card', () => {
+  const composer = require('../src/userscript/src/chatgpt/composer');
+  const filename = 'chatgpt-ide-task-card-scope.zip';
+  const chip = element('div', { 'data-testid': 'file-attachment' }, [text('span', filename)]);
+  const wrapper = element('div', { 'data-testid': 'file-upload-container' }, [
+    chip,
+    text('span', 'Processing another attachment'),
+    element('div', { role: 'progressbar' }),
+  ]);
+  const restore = installDocument(element('body', {}, [wrapper]));
+  try {
+    const status = composer.attachmentStatus(filename);
+    assert.equal(status.attached, true);
+    assert.equal(status.busy, false, 'a sibling progressbar must not block the ZIP');
+  } finally {
+    restore();
+  }
+});
+
+test('attachment status never treats Patchwork task details as an upload chip', () => {
+  const composer = require('../src/userscript/src/chatgpt/composer');
+  const filename = 'chatgpt-ide-task-previous-error.zip';
+  const dock = element('div', { id: 'patchwork-root' }, [
+    element('div', { 'data-testid': 'file-upload-status' }, [
+      text('span', `The attachment ${filename} is still processing`),
+      element('div', { role: 'progressbar' }),
+    ]),
+  ]);
+  const restore = installDocument(element('body', {}, [dock]));
+  try {
+    assert.equal(composer.attachmentStatus(filename).attached, false);
   } finally {
     restore();
   }
@@ -689,6 +926,38 @@ test('the Send control is found by test id and never clicked while generation ru
   try {
     assert.equal(composer.sendButtonState(true).clicked, true, 'the composer walks shadow roots');
     assert.equal(shadowSend.clicks, 1);
+  } finally {
+    restore();
+  }
+});
+
+test('a Send button that never enables reports upload state and safely retries', async () => {
+  const composer = require('../src/userscript/src/chatgpt/composer');
+  const filename = 'chatgpt-ide-task-stalled.zip';
+  const sendButton = element('button', { 'data-testid': 'send-button' });
+  sendButton.disabled = true;
+  const chip = element('div', { 'data-testid': 'file-attachment' }, [text('span', filename)]);
+  const restore = installDocument(element('body', {}, [sendButton, chip]));
+  try {
+    await assert.rejects(
+      composer.clickSend({ attachmentFilename: filename, timeoutMilliseconds: 0 }),
+      (error) => {
+        assert.equal(error.retrySubmission, true, 'Send was never clicked, so a fresh composer is safe');
+        assert.match(error.message, /No submission occurred/);
+        assert.deepEqual(error.diagnostics, {
+          kind: 'send-readiness',
+          revision: 'send-button-ready-v1',
+          clicked: false,
+          sendButtonFound: true,
+          sendButtonEnabled: false,
+          attachmentChipFound: true,
+          attachmentBusy: false,
+          submissionObserved: false,
+          conversationOpen: false,
+        });
+        return true;
+      },
+    );
   } finally {
     restore();
   }
@@ -808,6 +1077,14 @@ test('task labels and states match the states the agent can report', () => {
   assert.equal(
     taskConfigurationLabel({ answerOnly: false, model: 'sol', reasoningMode: 'high' }),
     'GPT-5.6 Sol · High · Agent',
+  );
+  assert.equal(
+    taskConfigurationLabel({ answerOnly: false, model: 'gpt-6-sol', reasoningMode: 'high' }),
+    'GPT-6 Sol · High · Agent',
+  );
+  assert.equal(
+    taskConfigurationLabel({ answerOnly: false, model: 'gpt-6-luna', reasoningMode: 'high' }),
+    'GPT-6 Luna · High · Agent',
   );
   assert.equal(
     taskConfigurationLabel({ summaryOnly: true, model: 'sol', reasoningMode: 'high' }),
@@ -1912,7 +2189,7 @@ test('the composer picker maps every menu choice to the slug ChatGPT expects', (
 
   const choices = picker.MENU_ITEMS.filter((item) => item.choice).map((item) => item.choice);
   assert.deepEqual(choices, [
-    'model:astra', 'model:sol', 'model:luna',
+    'model:astra', 'model:gpt-6-sol', 'model:gpt-6-luna', 'model:sol', 'model:luna',
     'reasoning:standard', 'reasoning:extended',
     'reasoning:default', 'reasoning:instant', 'reasoning:low',
     'reasoning:medium', 'reasoning:high', 'reasoning:extra-high',
@@ -1923,7 +2200,7 @@ test('the composer picker maps every menu choice to the slug ChatGPT expects', (
 
 test('the picker recognizes ChatGPT model controls without matching ordinary buttons', () => {
   const { NATIVE_PICKER_LABEL, NATIVE_PICKER_SELECTOR } = require('../src/userscript/src/chatgpt/model-picker');
-  for (const label of ['ChatGPT', 'ChatGPT 5.6', 'ChatGPT 6', 'GPT-6 Astra', 'GPT-6 Pro', '6 Astra', 'GPT-5.6 Sol', '5.6 Luna', 'Thinking', 'Thinking mini', 'Auto', 'Pro', 'Instant']) {
+  for (const label of ['ChatGPT', 'ChatGPT 5.6', 'ChatGPT 6', 'GPT-6 Astra', 'GPT-6 Pro', '6 Astra', '6 Sol', '6 Luna', 'GPT-5.6 Sol', '5.6 Luna', 'Thinking', 'Thinking mini', 'Auto', 'Pro', 'Instant']) {
     assert.equal(NATIVE_PICKER_LABEL.test(label), true, `${label} should be recognized`);
   }
   for (const label of ['Send', 'Attach files', 'Share', 'New chat', 'Sol Invictus', 'ChatGPT said:']) {
@@ -1970,6 +2247,70 @@ test('the request enforcer reads the picker at send time, not at task creation',
     assert.equal(verified.selectedModel, 'luna');
     assert.equal(verified.selectedReasoningMode, 'extra-high');
     assert.equal(verified.selectionSource, 'patchwork-selector');
+  } finally {
+    global.window = previous.window;
+    global.location = previous.location;
+    delete require.cache[require.resolve('../src/userscript/src/chatgpt/intercept')];
+  }
+});
+
+test('request enforcement covers both conversation endpoint families and their prepare requests', async () => {
+  delete require.cache[require.resolve('../src/userscript/src/chatgpt/intercept')];
+  const { beginEnforcement } = require('../src/userscript/src/chatgpt/intercept');
+  const previous = { window: global.window, location: global.location };
+  global.location = { origin: 'https://chatgpt.com' };
+  const sent = [];
+  global.window = {
+    fetch: async (url, init) => {
+      sent.push({ url: String(url), payload: JSON.parse(init.body) });
+      return new Response('data: {}', { status: 200 });
+    },
+  };
+  try {
+    for (const [endpoint, model, modelSlug] of [
+      ['/backend-api/f/conversation', 'gpt-6-luna', 'gpt-6-t-mini'],
+      ['/backend-api/f/conversation', 'gpt-6-sol', 'gpt-6-thinking'],
+      ['/backend-api/conversation', 'gpt-6-luna', 'gpt-6-t-mini'],
+      ['/backend-api/conversation', 'gpt-6-sol', 'gpt-6-thinking'],
+    ]) {
+      const enforcement = beginEnforcement({
+        configuration: taskRequestConfiguration(model, 'high'),
+        packageFilename: 'task.zip',
+      });
+      try {
+        await window.fetch(`https://chatgpt.com${endpoint}/prepare`, {
+          method: 'POST', body: JSON.stringify({ model: 'native', messages: [] }),
+        });
+        assert.equal(sent.at(-1).payload.model, modelSlug);
+        assert.equal(sent.at(-1).payload.thinking_effort, 'extended');
+        assert.equal(enforcement.isSettled(), false, 'prepare is not proof of submission');
+        await window.fetch(`https://chatgpt.com${endpoint}?source=tests`, {
+          method: 'POST',
+          body: JSON.stringify({ model: 'native', messages: [{ attachments: [{ id: 'file-task' }] }] }),
+        });
+        const verified = await enforcement.wait(1_000);
+        assert.equal(verified.model, modelSlug);
+        assert.equal(verified.selectedModel, model);
+        assert.equal(verified.thinkingEffort, 'extended');
+        assert.equal(sent.at(-1).payload.model, modelSlug);
+      } finally {
+        enforcement.dispose();
+      }
+      const blocked = beginEnforcement({
+        configuration: taskRequestConfiguration(model, 'high'),
+        packageFilename: 'task.zip',
+      });
+      try {
+        const count = sent.length;
+        await assert.rejects(window.fetch(`https://chatgpt.com${endpoint}`, {
+          method: 'POST', body: JSON.stringify({ model: 'native', messages: [] }),
+        }), /did not include the task ZIP/);
+        await assert.rejects(blocked.wait(1_000), /did not include the task ZIP/);
+        assert.equal(sent.length, count, 'a missing attachment aborts before reaching ChatGPT');
+      } finally {
+        blocked.dispose();
+      }
+    }
   } finally {
     global.window = previous.window;
     global.location = previous.location;
@@ -2143,8 +2484,9 @@ test('the picker governs ordinary sends, not only Patchwork task sends', async (
   try {
     // No task is in flight; only the composer picker is set.
     let pickerInstalled = true;
+    let selected = { model: 'luna', reasoningMode: 'high' };
     intercept.setAmbientConfiguration(() => (pickerInstalled
-      ? { ...taskRequestConfiguration('luna', 'high'), source: 'patchwork-selector' }
+      ? { ...taskRequestConfiguration(selected.model, selected.reasoningMode), source: 'patchwork-selector' }
       : null));
 
     await window.fetch('https://chatgpt.com/backend-api/f/conversation', {
@@ -2154,6 +2496,19 @@ test('the picker governs ordinary sends, not only Patchwork task sends', async (
     const rewritten = JSON.parse(sent.body);
     assert.equal(rewritten.model, 'gpt-5-6-t-mini', 'an ordinary chat is sent as Luna');
     assert.equal(rewritten.thinking_effort, 'extended');
+
+    selected = { model: 'gpt-6-sol', reasoningMode: 'extra-high' };
+    for (const endpoint of [
+      '/backend-api/f/conversation/prepare', '/backend-api/f/conversation',
+      '/backend-api/conversation/prepare', '/backend-api/conversation',
+    ]) {
+      await window.fetch(`https://chatgpt.com${endpoint}`, {
+        method: 'POST', body: JSON.stringify({ model: 'gpt-6-t-mini', messages: [] }),
+      });
+      const payload = JSON.parse(sent.body);
+      assert.equal(payload.model, 'gpt-6-thinking', 'GPT-6 Sol explicitly selects Thinking, not Luna');
+      assert.equal(payload.thinking_effort, 'max');
+    }
 
     // With no picker installed Patchwork must not touch ChatGPT's own request.
     pickerInstalled = false;

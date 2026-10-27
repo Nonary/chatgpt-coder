@@ -1,3 +1,5 @@
+const { TASK_MODEL_PICKER_OPTIONS } = require('../../shared/chatgpt');
+
 function query(parameters = {}) {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(parameters)) {
@@ -33,7 +35,14 @@ class Api {
     } catch {
       throw new AgentError('The local agent returned a malformed response.', response.status);
     }
-    if (response.status >= 400) throw new AgentError(payload.error || 'The local agent rejected that request.', response.status);
+    if (response.status >= 400) {
+      let message = payload.error || 'The local agent rejected that request.';
+      const rejectedModel = /^Unsupported ChatGPT model:\s*(\S+)\s*$/.exec(message)?.[1]?.toLowerCase();
+      if (rejectedModel && Object.hasOwn(TASK_MODEL_PICKER_OPTIONS, rejectedModel)) {
+        message += ' This model is supported by this userscript, but the running local agent does not recognize it. Restart the local Patchwork agent from the updated checkout, then reload ChatGPT and retry.';
+      }
+      throw new AgentError(message, response.status);
+    }
     return payload;
   }
 
