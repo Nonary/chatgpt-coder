@@ -599,6 +599,32 @@ class App {
         return app.refreshProjects(showErrors).then(() => app.renderActiveView());
       },
 
+      exportBundle() {
+        const { composer } = app.store.state;
+        const input = createTaskInput(composer);
+        if (input.repositories.length === 0 && !input.treeId) {
+          app.toast('Add at least one Git repository.', true);
+          return null;
+        }
+        return app.run(async () => {
+          const buffer = await app.api.exportBundle({
+            repositories: input.repositories,
+            submodules: input.submodules,
+            treeId: input.treeId,
+            includeIac: input.includeIac,
+          });
+          const url = URL.createObjectURL(new Blob([buffer], { type: 'application/zip' }));
+          const link = h('a', { href: url, download: 'patchwork-repositories.zip' });
+          try {
+            document.body.append(link);
+            link.click();
+          } finally {
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 60_000);
+          }
+        }, { success: 'Repository bundle exported.', failure: 'The repository bundle could not be exported.' });
+      },
+
       async createTask({ submit = true } = {}) {
         const { composer } = app.store.state;
         if (!composer.taskText.trim()) {

@@ -531,6 +531,11 @@ function renderComposer(ctx) {
         h('span', { class: 'composer-target-label' }, 'Target:'),
         targetSummary,
       ),
+      h('button', {
+        type: 'button',
+        title: 'Download the selected repositories without creating a task',
+        onclick: () => ctx.actions.exportBundle(),
+      }, 'Export bundle'),
       settingsButton,
     ),
     composerSurface,

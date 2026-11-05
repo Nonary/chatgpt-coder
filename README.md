@@ -144,6 +144,13 @@ Patchwork labels, not outgoing ChatGPT model identifiers.
    and can reopen the saved `/c/<id>` route later. Temporary-chat retention still
    depends on ChatGPT; an ID is a pointer, not a transcript backup.
 
+To download repository context without a task, click **Export bundle** beside the
+Tasks target. The ZIP includes the selected repositories, selected submodules,
+optional IaC context, a manifest, and extraction instructions. Pending changes
+are captured as snapshots. An existing coding tree is used when selected; a new
+tree selection exports the current checkouts without creating a tree. Exporting
+requires no task text, creates no task history or chat, and leaves the draft intact.
+
 If Git reports conflicts, Patchwork leaves the markers in place, reports the affected
 files, and offers **Retry apply**. **Resolve with ChatGPT** opens a follow-up task
 containing the dirty target, `CONFLICTS.md`, the original result patch, and the

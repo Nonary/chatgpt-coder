@@ -1010,3 +1010,49 @@ test('only one bridge window survives, and an orphaned one closes itself', async
   assert.match(transport, /new MessageChannel\(\)/, 'requests transfer a durable response port');
   assert.match(page, /event\.ports\?\.\[0\]/, 'the bridge replies through the transferred port');
 });
+
+test('bundle export downloads only selected repositories without a task and preserves pending changes', async (context) => {
+  const agent = await startAgent(context);
+  const first = await createRepository(agent.root, 'first');
+  const second = await createRepository(agent.root, 'second');
+  const unselected = await createRepository(agent.root, 'unselected');
+  await agent.call('POST', '/v1/workspace/repositories', { paths: [first, second, unselected] });
+  await fs.writeFile(path.join(first, 'hello.txt'), 'pending greeting\n');
+  await fs.writeFile(path.join(first, 'new.txt'), 'untracked content\n');
+  const { stdout: statusBefore } = await runGit(first, ['status', '--porcelain=v1']);
+  const { stdout: indexBefore } = await runGit(first, ['ls-files', '--stage']);
+  const tasksBefore = await agent.context.taskService.listTasks();
+  const request = (body, token = agent.config.token) => fetch(`http://127.0.0.1:${agent.port}/v1/bundles/export`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const denied = await request({ repositories: [{ path: first }] }, 'wrong-token');
+  assert.equal(denied.status, 401);
+  const empty = await request({ repositories: [] });
+  assert.equal(empty.status, 400);
+  assert.match((await empty.json()).error, /at least one Git repository/);
+
+  const response = await request({ repositories: [{ path: first }, { path: second, access: 'context' }] });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'application/zip');
+  const archive = new AdmZip(Buffer.from(await response.arrayBuffer()));
+  assert.equal(archive.getEntry('TASK.md'), null);
+  const instructions = archive.readAsText('AGENTS.md');
+  assert.doesNotMatch(instructions, /PATCHWORK_RESULT_V1|chatgpt-ide-result/);
+  const manifest = JSON.parse(archive.readAsText('manifest.json'));
+  assert.equal(manifest.taskId, undefined);
+  assert.deepEqual(manifest.repositories.map((item) => item.name).sort(), ['first', 'second']);
+  const snapshot = manifest.repositories.find((item) => item.name === 'first');
+  assert.equal(snapshot.snapshot, true);
+  const bundlePath = path.join(agent.root, 'exported.bundle');
+  await fs.writeFile(bundlePath, archive.getEntry(snapshot.bundleFile).getData());
+  const clonePath = path.join(agent.root, 'exported-clone');
+  await runGit(agent.root, ['clone', bundlePath, clonePath]);
+  await runGit(clonePath, ['checkout', snapshot.baseCommit]);
+  assert.equal(await fs.readFile(path.join(clonePath, 'hello.txt'), 'utf8'), 'pending greeting\n');
+  assert.equal(await fs.readFile(path.join(clonePath, 'new.txt'), 'utf8'), 'untracked content\n');
+  assert.equal((await runGit(first, ['status', '--porcelain=v1'])).stdout, statusBefore);
+  assert.equal((await runGit(first, ['ls-files', '--stage'])).stdout, indexBefore);
+  assert.deepEqual(await agent.context.taskService.listTasks(), tasksBefore);
+});

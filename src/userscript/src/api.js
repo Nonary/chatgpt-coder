@@ -154,6 +154,13 @@ class Api {
 
   task(taskId) { return this.get(`/v1/tasks/${encodeURIComponent(taskId)}`); }
 
+  exportBundle(input) {
+    return this.post('/v1/bundles/export', input, {
+      responseType: 'arraybuffer',
+      timeout: 300_000,
+    });
+  }
+
   createTask(input) { return this.post('/v1/tasks', input, { timeout: 300_000 }); }
 
   createFollowUp(taskId, input) {

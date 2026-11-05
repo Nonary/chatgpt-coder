@@ -567,9 +567,26 @@ class TaskService {
     }
   }
 
+  async exportBundle(input) {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'patchwork-export-'));
+    try {
+      const { packagePath } = await this.createPackage({
+        repositories: input.repositories,
+        includeIac: input.includeIac,
+      }, { exportDirectory: directory });
+      return await fs.readFile(packagePath);
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  }
+
   async createTask(input) {
+    return this.createPackage(input);
+  }
+
+  async createPackage(input, { exportDirectory = null } = {}) {
     const taskText = String(input.taskText || '').trim();
-    if (!taskText) throw new Error('Describe the software task before creating a package.');
+    if (!exportDirectory && !taskText) throw new Error('Describe the software task before creating a package.');
     if (!Array.isArray(input.repositories) || input.repositories.length === 0) {
       throw new Error('Add at least one Git repository.');
     }
@@ -620,7 +637,7 @@ class TaskService {
     }
     const repositoryIdsByPath = new Map(repositories.map((repository) => [repository.path, repository.id]));
     const taskId = crypto.randomUUID();
-    const taskDir = this.taskDirectory(taskId);
+    const taskDir = exportDirectory || this.taskDirectory(taskId);
     const bundlesDir = path.join(taskDir, 'repositories');
     await fs.mkdir(bundlesDir, { recursive: true });
 
@@ -801,7 +818,7 @@ class TaskService {
     const packageSkills = taskSkills.map(({ path: _path, ...skill }) => skill);
     const manifest = {
       schemaVersion: SCHEMA_VERSION,
-      taskId,
+      ...(exportDirectory ? {} : { taskId }),
       createdAt,
       repositories: publicRepositories,
       includesIacRepositories: iacPackage.includesIacRepositories,
@@ -815,23 +832,33 @@ class TaskService {
       answerOnly,
     };
     const taskMarkdown = `# Software task\n\n${taskText}\n`;
-    const agentInstructions = buildAgentInstructions(taskId, packageSkills, {
-      summaryOnly,
-      answerOnly,
-      includeIac: Boolean(input.includeIac),
-      prompts: packagePrompts,
-    });
+    const agentInstructions = exportDirectory
+      ? `# Repository bundle export
+
+This archive contains the selected Git repositories and no task.
+Read manifest.json for each repository's bundleFile and baseCommit. Clone each
+bundle into a separate directory and check out its baseCommit to restore the
+captured files, including any uncommitted changes represented by a snapshot.
+Submodule repositories are bundled separately; use their relations in the manifest.
+Any iac_repos entries are read-only infrastructure context.
+`
+      : buildAgentInstructions(taskId, packageSkills, {
+        summaryOnly,
+        answerOnly,
+        includeIac: Boolean(input.includeIac),
+        prompts: packagePrompts,
+      });
 
     await Promise.all([
       fs.writeFile(path.join(taskDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`),
-      fs.writeFile(path.join(taskDir, 'TASK.md'), taskMarkdown),
+      ...(exportDirectory ? [] : [fs.writeFile(path.join(taskDir, 'TASK.md'), taskMarkdown)]),
       fs.writeFile(path.join(taskDir, 'AGENTS.md'), agentInstructions),
     ]);
 
     const packagePath = path.join(taskDir, `chatgpt-ide-task-${taskId}.zip`);
     const zip = new AdmZip();
     zip.addLocalFile(path.join(taskDir, 'manifest.json'));
-    zip.addLocalFile(path.join(taskDir, 'TASK.md'));
+    if (!exportDirectory) zip.addLocalFile(path.join(taskDir, 'TASK.md'));
     zip.addLocalFile(path.join(taskDir, 'AGENTS.md'));
     if (input.conflictContext) zip.addLocalFile(path.join(taskDir, 'CONFLICTS.md'));
     for (const prompt of packagePrompts) {
@@ -847,6 +874,7 @@ class TaskService {
     for (const skill of taskSkills) zip.addLocalFolder(skill.path, skill.directory);
     for (const patch of conflictPatchFiles) zip.addLocalFile(path.join(taskDir, patch.file), 'conflicts');
     await fs.writeFile(packagePath, await zip.toBufferPromise());
+    if (exportDirectory) return { packagePath };
     const packageStat = await fs.stat(packagePath);
 
     const record = {

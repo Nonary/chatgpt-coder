@@ -5,6 +5,7 @@ const { resolveGitSummaryPrompt } = require('../services/prompt-service');
 const {
   buildFollowUpPrompt, followUpTurn, resolveTreeTaskRepositories,
 } = require('../services/task-service');
+const { sendBuffer } = require('../http');
 const { validateCommitMessage } = require('../services/worktree-service');
 const {
   conversationIdFromRouteUrl,
@@ -41,6 +42,28 @@ function register(router, context) {
     const filePath = path.join(directory, name);
     await fs.writeFile(filePath, rawBody);
     return { name, path: filePath, size: rawBody.length };
+  });
+
+  router.post('/v1/bundles/export', async ({ body, response }) => {
+    let repositories = await gitService.resolveTaskRepositories(
+      Array.isArray(body.repositories) ? body.repositories : [],
+      body.submodules,
+    );
+    if (body.treeId) {
+      const tree = await worktreeService.inspect(await worktreeService.get(body.treeId));
+      if (!tree.available) throw new Error(tree.error || 'The selected coding tree is unavailable.');
+      if (repositories.length === 0) {
+        repositories = await gitService.resolveTaskRepositories(
+          [{ path: tree.repositoryPath }], body.submodules,
+        );
+      }
+      repositories = await resolveTreeTaskRepositories(tree, repositories);
+    }
+    const buffer = await taskService.exportBundle({ repositories, includeIac: body.includeIac });
+    sendBuffer(response, 200, buffer, 'application/zip', {
+      'Content-Disposition': 'attachment; filename="patchwork-repositories.zip"',
+    });
+    return null;
   });
 
   router.get('/v1/tasks', async () => ({ tasks: await taskService.listTasks() }));
