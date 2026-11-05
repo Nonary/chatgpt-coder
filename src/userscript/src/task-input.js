@@ -1,10 +1,10 @@
+const { repositoryAccess } = require('./repository-selections');
+
 function createTaskInput(composer, chatgptProject = null) {
   const input = {
     taskText: composer.taskText,
     repositories: composer.repositories.map((repository) => {
-      const access = repository.access === 'context' || repository.readOnly === true
-        ? 'context'
-        : 'edit';
+      const access = repositoryAccess(repository);
       return {
         path: repository.path,
         access,

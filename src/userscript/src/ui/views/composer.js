@@ -26,6 +26,8 @@ const {
   promptDescription,
 } = require('../composer-common');
 
+const { renderRepositoryProjects } = require('../repository-projects');
+
 const NEW_TREE_VALUE = '__new__';
 const NEW_PROJECT_VALUE = '__new__';
 const SKILL_CACHE_TTL_MILLISECONDS = 60_000;
@@ -332,6 +334,8 @@ function renderComposer(ctx) {
     svg('M12 8.3a3.7 3.7 0 1 0 0 7.4 3.7 3.7 0 0 0 0-7.4Zm0-5.3v2m0 11v2m8.1-9.6-1.7 1m-12.8 7.4-1.7 1m0-9.4 1.7 1m12.8 7.4 1.7 1M6.7 5.7l1 1.7m8.6 8.9 1 1.7m0-12.3-1 1.7M7.7 16.3l-1 1.7', { size: 16, strokeWidth: 1.7 }),
   );
 
+  const repositoryProjects = renderRepositoryProjects(ctx);
+
   const targetSummary = h(
     'span',
     { class: 'composer-target-value', title: composerTargetSummary(state) },
@@ -408,6 +412,7 @@ function renderComposer(ctx) {
     const currentState = ctx.store.state;
     const currentComposer = currentState.composer;
     renderComposerChips();
+    repositoryProjects.updateProjects();
     if (taskText.value !== currentComposer.taskText) taskText.value = currentComposer.taskText || '';
     const configuration = composerConfigurationLabel(currentComposer);
     modelLabel.textContent = configuration;
@@ -522,6 +527,7 @@ function renderComposer(ctx) {
   const root = h(
     'div',
     { class: 'composer-root' },
+    repositoryProjects,
     h(
       'div',
       { class: 'composer-target-bar' },

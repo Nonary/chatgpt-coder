@@ -21,6 +21,7 @@ const { closeComposerPopover } = require('./ui/composer-controls');
 const { reportLayout } = require('./ui/layout-report');
 const { conversationIdFromRouteUrl, taskRequestConfiguration } = require('../../shared/chatgpt');
 const { createTaskInput } = require('./task-input');
+const { repositorySelection, repositorySelectionKey } = require('./repository-selections');
 const { repositoryPathKey } = require('../../shared/repository-paths');
 const { parseHarText } = require('./chatgpt/har');
 const {
@@ -74,6 +75,7 @@ class App {
   }
 
   setRepositoryScope(paths, { reason = 'repository-scope' } = {}) {
+    this.repositorySelectionVersion = (this.repositorySelectionVersion || 0) + 1;
     const normalized = this.store.setRepositoryScope(paths, reason);
     this.persist('repository-scope', JSON.stringify(normalized));
     this.persist('source-repository', '');
@@ -303,6 +305,7 @@ class App {
   }
 
   async refreshSourcePaths(paths) {
+    const scopeVersion = this.repositorySelectionVersion;
     const uniquePaths = [...new Set((paths || []).filter(Boolean))];
     if (uniquePaths.length === 0) return { ...this.store.state.sourceStatuses };
 
@@ -316,8 +319,11 @@ class App {
         this.toast(error.message, true);
       }
     }));
-    this.store.set({ sourceStatuses: next }, 'source');
-    return next;
+    if (scopeVersion !== this.repositorySelectionVersion) return this.store.state.sourceStatuses;
+    const scoped = Object.fromEntries(Object.entries(next)
+      .filter(([repositoryPath]) => this.store.state.repositoryScopePaths.includes(repositoryPath)));
+    this.store.set({ sourceStatuses: scoped }, 'source');
+    return scoped;
   }
 
   async refreshSource(repositoryPath = null) {
@@ -484,6 +490,39 @@ class App {
           app.toast(error.message, true);
           await app.checkForUpdate();
         }
+      },
+
+      switchRepositorySelection(value) {
+        const selection = repositorySelection(value);
+        const version = (app.repositorySelectionVersion || 0) + 1;
+        app.repositorySelectionVersion = version;
+        return app.run(async () => {
+          if (!selection.repositories.length) throw new Error('This repository project has no repositories.');
+          // Validate every path before replacing the live scope. A newer switch
+          // or manual selection takes precedence over an older pending request.
+          const { repositories } = await app.api.addRepositories(selection.repositories.map((item) => item.path));
+          if (version !== app.repositorySelectionVersion) return;
+          app.mergeRepositories(repositories, 'silent');
+          if (repositorySelectionKey(app.store.state.composer) !== repositorySelectionKey(selection)) {
+            app.store.rememberRepositorySelection();
+          }
+          const paths = repositories.map((repository) => repository.path);
+          app.setRepositoryScope(paths, { reason: 'silent' });
+          app.store.setComposer({
+            repositories: repositories.map((repository, index) => ({
+              ...repository,
+              access: selection.repositories[index].access,
+              readOnly: selection.repositories[index].access === 'context',
+            })),
+            submodules: selection.submodules,
+            treeSelection: '',
+            treeName: '',
+            skillIds: [],
+          }, 'silent');
+          app.persist('task-tree', '');
+          app.renderActiveView();
+          await app.refreshSourcePaths(paths);
+        }, { failure: 'The repository project could not be selected.' });
       },
 
       manageRepositoryScope({ onDone = null } = {}) {

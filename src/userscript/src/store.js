@@ -1,3 +1,5 @@
+const { repositoryAccess, repositorySelection, repositorySelectionKey, readRepositoryProjects } = require('./repository-selections');
+
 const PREFERENCE_PREFIX = 'patchwork.';
 const { readStorage, writeStorage } = require('./ui/storage');
 const { readSavedConversations } = require('./chatgpt/saved-conversations');
@@ -30,12 +32,17 @@ function writePreference(key, value) {
 class Store {
   constructor() {
     this.listeners = new Set();
+    const initialSelection = repositorySelection(readJsonPreference('repository-selection', {}));
+    const recentSelections = readJsonPreference('recent-repository-selections', []);
     this.state = {
       connected: false,
       transport: null,
       tasks: [],
       trees: [],
       repositories: [],
+      repositoryProjects: readRepositoryProjects(readJsonPreference('repository-projects', [])),
+      recentRepositorySelections: (Array.isArray(recentSelections) ? recentSelections : [])
+        .map(repositorySelection).filter((item) => item.repositories.length).slice(0, 8),
       prompts: [],
       skills: [],
       projects: [],
@@ -50,11 +57,8 @@ class Store {
       historySearch: '',
       historyState: 'all',
       composer: {
-        repositories: [],
-        submodules: {
-          mode: 'none',
-          selections: {},
-        },
+        repositories: initialSelection.repositories,
+        submodules: initialSelection.submodules,
         attachments: [],
         skillIds: [],
         promptIds: [],
@@ -110,6 +114,11 @@ class Store {
       normalized.push(repositoryPath);
     }
 
+    if (this.state.composer.repositories.length
+      && JSON.stringify(normalized) !== JSON.stringify(this.state.repositoryScopePaths)) {
+      this.rememberRepositorySelection();
+    }
+
     const sourceStatuses = Object.fromEntries(
       Object.entries(this.state.sourceStatuses)
         .filter(([repositoryPath]) => normalized.includes(repositoryPath)),
@@ -122,16 +131,56 @@ class Store {
     this.state.composer.repositories = normalized.map((repositoryPath) => {
       const repository = repositoryByPath.get(repositoryPath);
       const current = composerRepositoryByPath.get(repositoryPath);
-      return current ? { ...repository, access: current.access || 'edit' } : { ...repository, access: 'edit' };
+      const access = repositoryAccess(current || repository);
+      return { ...repository, access, readOnly: access === 'context' };
     });
     this.state.sourceStatuses = sourceStatuses;
     this.state.sourceExpandedPaths = sourceExpandedPaths;
+    writePreference('repository-selection', JSON.stringify(repositorySelection(this.state.composer)));
     this.notify(reason);
     return normalized;
   }
 
+  rememberRepositorySelection() {
+    const previous = repositorySelection(this.state.composer);
+    if (!previous.repositories.length) return;
+    const key = repositorySelectionKey(previous);
+    this.state.recentRepositorySelections = [previous, ...this.state.recentRepositorySelections
+      .filter((item) => repositorySelectionKey(item) !== key)].slice(0, 8);
+    writePreference('recent-repository-selections', JSON.stringify(this.state.recentRepositorySelections));
+  }
+
+  saveRepositoryProject(name, id = null, { updateSelection = true } = {}) {
+    const normalizedName = String(name || '').trim().slice(0, 100);
+    if (!normalizedName) throw new Error('Enter a repository project name.');
+    const existing = this.state.repositoryProjects.find((project) => project.id === id);
+    if (id && !existing) throw new Error('That repository project no longer exists.');
+    if (this.state.repositoryProjects.some((project) => project.id !== id
+      && project.name.toLowerCase() === normalizedName.toLowerCase())) {
+      throw new Error('A repository project with that name already exists.');
+    }
+    const selection = repositorySelection(updateSelection ? this.state.composer : existing);
+    if (!selection.repositories.length) throw new Error('Choose at least one repository before saving a project.');
+    const project = { id: id || crypto.randomUUID(), name: normalizedName, ...selection };
+    this.state.repositoryProjects = existing
+      ? this.state.repositoryProjects.map((item) => item.id === id ? project : item)
+      : [...this.state.repositoryProjects, project];
+    writePreference('repository-projects', JSON.stringify(this.state.repositoryProjects));
+    this.notify('repository-projects');
+    return project;
+  }
+
+  removeRepositoryProject(id) {
+    this.state.repositoryProjects = this.state.repositoryProjects.filter((project) => project.id !== id);
+    writePreference('repository-projects', JSON.stringify(this.state.repositoryProjects));
+    this.notify('repository-projects');
+  }
+
   setComposer(patch, reason = 'composer') {
     Object.assign(this.state.composer, patch);
+    if ('repositories' in patch || 'submodules' in patch) {
+      writePreference('repository-selection', JSON.stringify(repositorySelection(this.state.composer)));
+    }
     this.notify(reason);
   }
 

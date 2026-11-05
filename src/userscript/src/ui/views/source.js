@@ -2,6 +2,8 @@ const {
   formatDateTime, h, replace, shortCommit,
 } = require('../dom');
 
+const { renderRepositoryProjects } = require('../repository-projects');
+
 function statusClass(change) {
   if (change.untracked) return 'untracked';
   if (change.indexStatus === 'U' || change.worktreeStatus === 'U') return 'conflicted';
@@ -396,6 +398,7 @@ function renderSource(ctx) {
   const header = h(
     'div',
     { class: 'card source-scope-card' },
+    renderRepositoryProjects(ctx),
     h(
       'div',
       { class: 'row' },

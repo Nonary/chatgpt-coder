@@ -754,3 +754,9 @@ button.picker-back { min-height: 30px; padding: 0 4px; }
 .task-turn.failed .task-turn-marker { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
 .task-follow-up-card { margin-bottom: 4px; }
 .task-follow-up-note { color: var(--text-tertiary); font-size: 12px; line-height: 17px; }
+
+.repository-project-controls { gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.repository-project-select { flex: 1; min-width: 140px; width: 0; }
+.repository-project-manager, .repository-project-entry { display: flex; flex-direction: column; gap: 10px; }
+.repository-project-entry { padding: 12px 0; border-bottom: 1px solid var(--border); }
+.repository-project-actions { gap: 6px; flex-wrap: wrap; }

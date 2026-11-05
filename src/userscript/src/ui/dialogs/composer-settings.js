@@ -1,8 +1,6 @@
 const { h, option, replace } = require('../dom');
 
-function repositoryAccess(repository) {
-  return repository?.access === 'context' || repository?.readOnly === true ? 'context' : 'edit';
-}
+const { repositoryAccess } = require('../../repository-selections');
 
 function normalizePath(value) {
   const path = String(value || '').replaceAll('\\', '/').replace(/\/+$/, '');
@@ -162,12 +160,11 @@ function openComposerSettings({ ctx, newTreeValue, newProjectValue }) {
           'select',
           {
             class: 'field-control workspace-access-select',
-            disabled: askMode,
-            title: askMode ? 'Ask tasks are read-only. Agent access is preserved.' : `Access for ${repository.name}`,
+            title: `Agent access for ${repository.name}. Ask tasks are always read-only.`,
             onchange: () => {
               ctx.store.setComposer({
                 repositories: ctx.store.state.composer.repositories.map((item) => (
-                  item.path === repository.path ? { ...item, access: accessSelect.value } : item
+                  item.path === repository.path ? { ...item, access: accessSelect.value, readOnly: accessSelect.value === 'context' } : item
                 )),
               }, 'silent');
               sync();
@@ -258,7 +255,7 @@ function openComposerSettings({ ctx, newTreeValue, newProjectValue }) {
           'select',
           {
             class: 'field-control workspace-access-select',
-            disabled: askMode || !submodule.available || !checked,
+            disabled: !submodule.available || !checked,
             onchange: () => updateSubmoduleSelection(submodule.selectionKey, { access: accessSelect.value }),
           },
           option('context', 'Context', access === 'context'),
@@ -293,7 +290,7 @@ function openComposerSettings({ ctx, newTreeValue, newProjectValue }) {
     );
 
     submoduleBulkRow.hidden = config.mode === 'none' || available.length === 0;
-    bulkAccessSelect.disabled = askMode;
+    bulkAccessSelect.disabled = false;
     if (included.length > 0 && editableSubmodules.length === included.length) bulkAccessSelect.value = 'edit';
     else bulkAccessSelect.value = 'context';
 

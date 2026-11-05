@@ -144,6 +144,17 @@ Patchwork labels, not outgoing ChatGPT model identifiers.
    and can reopen the saved `/c/<id>` route later. Temporary-chat retention still
    depends on ChatGPT; an ID is a pointer, not a transcript backup.
 
+Use **Switch repository project…** in Tasks or Source Control to restore a saved
+repository group or one of the eight most recent selections. **Save / manage
+projects** can save the current selection, rename a project, replace its repository
+selection, or delete it. Groups retain Edit/Context and submodule settings and are
+stored in this browser, separately from ChatGPT projects. Switching validates all
+repository paths before applying the group, clears the coding-tree target and
+repository-specific skills, and preserves task text and attachments.
+
+Edit/Context choices can be changed in either Ask or Agent mode and survive page
+reloads. Ask tasks still package every repository as read-only context.
+
 To download repository context without a task, click **Export bundle** beside the
 Tasks target. The ZIP includes the selected repositories, selected submodules,
 optional IaC context, a manifest, and extraction instructions. Pending changes
