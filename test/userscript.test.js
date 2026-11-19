@@ -1166,6 +1166,52 @@ test('an applied task permanently supersedes an older Git Summary, even when tha
   assert.equal(latestSourceSuggestionTask([summaryTask, appliedTask, regeneratedSummary], '/repo/a')?.taskId, 'summary-new');
 });
 
+test('export branch search matches across repository paths and branch names', () => {
+  const { matchingBranches } = require('../src/userscript/src/ui/dialogs/bundle-export');
+  const entries = [
+    { repository: { path: '/projects/mobile', name: 'mobile' }, branches: [
+      { ref: 'refs/heads/main', name: 'main' },
+      { ref: 'refs/heads/feature/search', name: 'feature/search' },
+    ] },
+    { repository: { path: '/projects/api', name: 'backend' }, branches: [
+      { ref: 'refs/heads/feature/search', name: 'feature/search' },
+    ] },
+  ];
+  assert.deepEqual(matchingBranches(entries, 'mobile search').map((item) => item.branches.length), [1, 0]);
+  assert.deepEqual(matchingBranches(entries, 'FEATURE/SEARCH').map((item) => item.branches.length), [1, 1]);
+  assert.deepEqual(matchingBranches(entries, 'missing').map((item) => item.branches.length), [0, 0]);
+});
+
+test('selected branch view excludes mandatory checkouts but retains filtered additions', () => {
+  const { matchingBranches } = require('../src/userscript/src/ui/dialogs/bundle-export');
+  const entries = [
+    { repository: { path: '/projects/web', name: 'web' }, branches: [
+      { ref: 'refs/heads/main', name: 'main', current: true },
+      { ref: 'refs/heads/feature/search', name: 'feature/search', current: false },
+      { ref: 'refs/remotes/origin/release', name: 'origin/release', current: false },
+    ] },
+    { repository: { path: '/projects/api', name: 'api' }, branches: [
+      { ref: 'refs/heads/main', name: 'main', current: true },
+      { ref: 'refs/heads/feature/search', name: 'feature/search', current: false },
+    ] },
+  ];
+  const selected = new Map([
+    ['/projects/web', new Set(['refs/heads/main', 'refs/heads/feature/search'])],
+    ['/projects/api', new Set(['refs/heads/main'])],
+  ]);
+
+  assert.deepEqual(matchingBranches(entries, '', { selected, selectedOnly: true })
+    .map(({ branches }) => branches.map(({ name }) => name)), [['feature/search'], []]);
+  assert.deepEqual(matchingBranches(entries, 'api', { selected, selectedOnly: true })
+    .map(({ branches }) => branches.length), [0, 0]);
+  assert.deepEqual(matchingBranches(entries, 'search')
+    .map(({ branches }) => branches.length), [1, 1]);
+
+  selected.get('/projects/api').add('refs/heads/feature/search');
+  assert.deepEqual(matchingBranches(entries, 'search', { selected, selectedOnly: true })
+    .map(({ branches }) => branches.length), [1, 1]);
+});
+
 test('repository additions merge into the existing workspace catalog', (context) => {
   const stylesPath = require.resolve('../src/userscript/src/ui/styles.css');
   const previousStyles = require.cache[stylesPath];
@@ -2570,4 +2616,21 @@ test('the first send after a new-chat composer remount retains the active select
   assert.match(pickerSource, /function hasActiveSelection\(\)/);
   assert.match(appSource, /modelPicker\.hasActiveSelection\(\)/);
   assert.doesNotMatch(appSource, /if \(!modelPicker\.isInstalled\(\)\) return null/);
+});
+
+test('new-task request carries optional branch refs without changing its repository access', () => {
+  const { createTaskInput } = require('../src/userscript/src/task-input');
+  const composer = {
+    taskText: 'Review both branches',
+    repositories: [{ path: '/repo', access: 'context' }],
+    branchSelections: [{ path: '/repo', refs: ['refs/heads/feature/demo'] }],
+    attachments: [], skillIds: [], promptIds: [], model: 'default', reasoningMode: 'default',
+    includeIac: false, mode: 'agent', submodules: { mode: 'none' }, treeSelection: '',
+  };
+  const input = createTaskInput(composer);
+  assert.deepEqual(input.branchSelections, [{ path: '/repo', refs: ['refs/heads/feature/demo'] }]);
+  assert.equal(input.repositories[0].readOnly, true);
+  assert.equal(input.repositories[0].access, 'context');
+  assert.deepEqual(createTaskInput({ ...composer, branchSelections: undefined }).branchSelections, []);
+  assert.deepEqual(createTaskInput({ ...composer, treeSelection: '__new__' }).branchSelections, []);
 });

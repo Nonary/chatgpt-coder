@@ -164,7 +164,7 @@ async function createSnapshotBundle(repository, snapshotPath, outputPath) {
   };
 }
 
-async function createWorkingSnapshotBundle(repository, scratchPath, outputPath) {
+async function createWorkingSnapshotBundle(repository, scratchPath, outputPath, revisions = ['--all']) {
   if (!repository.hasHead) {
     return createSnapshotBundle(repository, path.join(scratchPath, 'repository'), outputPath);
   }
@@ -195,11 +195,36 @@ async function createWorkingSnapshotBundle(repository, scratchPath, outputPath) 
   const snapshotRef = `refs/patchwork/task-bundles/${crypto.randomUUID()}`;
   await runGit(repository.path, ['update-ref', snapshotRef, snapshotCommit]);
   try {
-    await createBundle(repository, outputPath, ['--all', snapshotRef]);
+    await createBundle(repository, outputPath, [...revisions, snapshotRef]);
   } finally {
     await runGit(repository.path, ['update-ref', '-d', snapshotRef]).catch(() => {});
   }
   return { baseCommit: snapshotCommit, snapshotFingerprint: fingerprintAfter };
+}
+
+// List real local and remote-tracking branch refs (never symbolic remote HEAD aliases).
+// Export requests use these exact refs, rather than accepting arbitrary Git revisions.
+async function listBranches(repository) {
+  const { stdout } = await runGit(repository.path, [
+    'for-each-ref', '--format=%(refname)%00%(objectname)%00%(symref)',
+    'refs/heads', 'refs/remotes',
+  ]);
+  const currentRef = repository.branch === '(detached HEAD)' ? null : `refs/heads/${repository.branch}`;
+  return stdout.split(/\r?\n/).filter(Boolean).map((line) => {
+    const [ref, commit, symbolic] = line.split('\0');
+    if (symbolic) return null;
+    const kind = ref.startsWith('refs/heads/') ? 'local' : 'remote';
+    return {
+      ref,
+      name: ref.slice(kind === 'local' ? 'refs/heads/'.length : 'refs/remotes/'.length),
+      commit,
+      kind,
+      current: ref === currentRef,
+    };
+  }).filter(Boolean).sort((left, right) =>
+    Number(right.current) - Number(left.current)
+    || Number(left.kind === 'remote') - Number(right.kind === 'remote')
+    || left.name.localeCompare(right.name));
 }
 
 async function createBundle(repository, outputPath, revisions = ['--all', 'HEAD']) {
@@ -275,6 +300,7 @@ module.exports = {
   fingerprintRepository,
   inspectRepository,
   inspectPatch,
+  listBranches,
   listConflictedFiles,
   listSnapshotPaths,
   runGit,

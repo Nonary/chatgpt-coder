@@ -1,7 +1,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { fingerprintRepository, inspectRepository, runGit } = require('./git');
+const { fingerprintRepository, inspectRepository, listBranches, runGit } = require('./git');
 const {
   mergeRepositoryCatalog: mergeSharedRepositoryCatalog,
   repositoryPathKey: sharedRepositoryPathKey,
@@ -460,6 +460,11 @@ class GitService {
     }
 
     return [...resolved.values()];
+  }
+
+  async branches(repositoryPath) {
+    const repository = await inspectRepository(repositoryPath, { includeStatus: false });
+    return { repository, branches: await listBranches(repository) };
   }
 
   async historyForRepository(repository, limit = 20) {

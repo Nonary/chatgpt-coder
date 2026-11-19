@@ -155,17 +155,55 @@ repository-specific skills, and preserves task text and attachments.
 Edit/Context choices can be changed in either Ask or Agent mode and survive page
 reloads. Ask tasks still package every repository as read-only context.
 
+In **Tasks → New task**, click **Branches · Checkout only** beside the target
+summary to choose additional branches for each selected repository. The picker
+supports search, local and remote-tracking refs, and selecting/clearing matches.
+The current checkout remains the base and is always included. The button updates
+to show the number of extra branches selected, and task packages include their
+history and `includedBranches` metadata without switching the working tree.
+Branch selection is disabled for coding-tree targets; return to the current
+checkouts to include extra branches.
+
 To download repository context without a task, click **Export bundle** beside the
 Tasks target. The ZIP includes the selected repositories, selected submodules,
 optional IaC context, a manifest, and extraction instructions. Pending changes
 are captured as snapshots. An existing coding tree is used when selected; a new
-tree selection exports the current checkouts without creating a tree. Exporting
-requires no task text, creates no task history or chat, and leaves the draft intact.
+tree selection exports the current checkouts without creating a tree. The export
+branch picker lists local and remote-tracking branches for each included repository,
+with searchable checkboxes and bulk selection. The current checkout is always
+included by default; optional branches can be selected for the download, initially
+preselected from the new task's branch choices. The
+manifest's `includedBranches` lists the exported refs and commits, while
+`baseCommit` still identifies the checked-out (or working-tree snapshot) revision.
+Exporting requires no task text, creates no task history or chat, and leaves the
+draft intact.
 
-If Git reports conflicts, Patchwork leaves the markers in place, reports the affected
-files, and offers **Retry apply**. **Resolve with ChatGPT** opens a follow-up task
-containing the dirty target, `CONFLICTS.md`, the original result patch, and the
-original attachments.
+To apply a downloaded result **without the original task**, open **Tasks → Import
+result without task** directly under **New task**. Choose a `.txt` Patchwork
+result, map each changed patch to a local Git repository (or browse for one),
+then confirm. The import does not require a saved task, original checkout, or
+matching base commit. Patchwork preflights all mapped repositories, applies clean
+patches directly, tries a three-way merge when Git has the necessary original
+blobs, and leaves results uncommitted. It will not force unresolved conflicts or
+silently select a target based on the repository name. If a three-way merge
+conflicts or its original Git blobs are unavailable, Patchwork leaves the
+mapped repositories untouched and saves a **Needs conflict resolution** task
+containing all imported patches. Choose **Resolve in a new chat** directly from
+the import dialog (or later from the saved task) to use the normal conflict
+resolution flow. The generated resolution ZIP includes the selected repositories'
+current contents, `CONFLICTS.md`, and all original imported patches, even if
+Git could not create conflict markers. A failed apply after preflight is also
+eligible when all earlier changes were successfully reversed.
+
+When a task result returns to a changed working tree, Patchwork first checks
+whether it can apply cleanly or is already present. Otherwise it tries a
+three-way merge using a disposable Git index, without staging or discarding
+the user's work. Only actual unmerged files trigger conflict resolution;
+other apply failures can be retried without opening a resolution chat.
+**Resolve with ChatGPT** packages the conflicting target, `CONFLICTS.md`, the
+original result patch, and the original attachments. Coding-tree commits include
+only result files when local changes are unrelated; when a result overlaps
+existing local edits, the applied changes are left uncommitted for review.
 
 ## What lives where
 

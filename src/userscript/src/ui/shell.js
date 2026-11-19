@@ -369,12 +369,12 @@ class Shell {
   }
 
   modal({
-    title, body, footer, width,
+    title, body, footer, width, className,
   }) {
     let handle;
     const dialog = h(
       'div',
-      { class: 'modal', style: width ? { width } : null },
+      { class: className ? `modal ${className}` : 'modal', style: width ? { width } : null },
       h(
         'div',
         { class: 'modal-header' },

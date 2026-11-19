@@ -58,6 +58,7 @@ class Store {
       historyState: 'all',
       composer: {
         repositories: initialSelection.repositories,
+        branchSelections: [],
         submodules: initialSelection.submodules,
         attachments: [],
         skillIds: [],
@@ -134,6 +135,8 @@ class Store {
       const access = repositoryAccess(current || repository);
       return { ...repository, access, readOnly: access === 'context' };
     });
+    this.state.composer.branchSelections = (this.state.composer.branchSelections || [])
+      .filter((selection) => normalized.includes(selection.path));
     this.state.sourceStatuses = sourceStatuses;
     this.state.sourceExpandedPaths = sourceExpandedPaths;
     writePreference('repository-selection', JSON.stringify(repositorySelection(this.state.composer)));

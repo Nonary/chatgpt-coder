@@ -282,6 +282,56 @@ test('a task travels create, download, submit, result, and apply entirely over H
   assert.equal((await agent.call('GET', '/v1/tasks')).payload.tasks.length, 0);
 });
 
+test('taskless imports with missing merge blobs offer the existing conflict-resolution submission', async (context) => {
+  const agent = await startAgent(context);
+  const workspace = await fs.mkdtemp(path.join(temporaryRoot, 'patchwork-agent-import-conflict-'));
+  context.after(() => fs.rm(workspace, { recursive: true, force: true }));
+  const repositoryPath = await createRepository(workspace);
+  await fs.writeFile(path.join(repositoryPath, 'hello.txt'), 'incoming version\n');
+  const originalPatch = (await runGit(repositoryPath, ['diff', '--binary', 'HEAD', '--', 'hello.txt'])).stdout;
+  const inaccessibleBasePatch = originalPatch.replace(/^(index )[0-9a-f]+(\.\.[0-9a-f]+)/m,
+    '$1deadbeefdeadbeefdeadbeefdeadbeefdeadbeef$2');
+  assert.notEqual(inaccessibleBasePatch, originalPatch);
+  await fs.writeFile(path.join(repositoryPath, 'hello.txt'), 'existing local version\n');
+  const text = `PATCHWORK_RESULT_V1\n${JSON.stringify({
+    schemaVersion: 2, transport: 'plain-text-base64', taskId: 'gone-from-history',
+    status: 'completed', summary: 'Change hello.txt',
+    commitMessage: 'fix(import): change the greeting',
+    repositories: [{ id: 'foreign-repository', baseCommit: 'missing-on-machine',
+      patchEncoding: 'base64', patch: Buffer.from(inaccessibleBasePatch).toString('base64') }],
+  })}\nPATCHWORK_RESULT_END`;
+
+  const importResponse = await agent.call('POST', '/v1/results/apply', {
+    text, targets: [{ id: 'foreign-repository', path: repositoryPath }],
+  });
+  assert.equal(importResponse.status, 200);
+  assert.equal(importResponse.payload.status, 'conflicted');
+  const conflicted = importResponse.payload.conflictTask;
+  assert.equal(conflicted.standaloneImport, true);
+  assert.equal(conflicted.state, 'conflicted');
+  assert.equal(conflicted.result.patches.length, 1);
+  assert.equal(await fs.readFile(path.join(repositoryPath, 'hello.txt'), 'utf8'), 'existing local version\n');
+
+  const response = await agent.call('POST', `/v1/tasks/${conflicted.taskId}/resolve-conflict`, {
+    additionalInstructions: 'Keep the local changes while incorporating the imported patch.',
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.payload.task.state, 'conflicted', 'the original remains linked to the resolution');
+  const resolution = response.payload.resolutionTask;
+  assert.ok(resolution);
+  assert.equal(resolution.resolvesTaskId, conflicted.taskId);
+  assert.equal(resolution.state, 'prepared');
+  assert.match(resolution.taskText, /Keep the local changes/);
+  const archive = new AdmZip(await fs.readFile(resolution.packagePath));
+  const conflictGuide = archive.getEntry('CONFLICTS.md').getData().toString('utf8');
+  assert.match(conflictGuide, /original blobs needed for a three-way merge/);
+  assert.match(conflictGuide, /manual/i);
+  const patchEntry = archive.getEntry(`conflicts/${conflicted.result.patches[0].id}.patch`);
+  assert.ok(patchEntry);
+  assert.equal(patchEntry.getData().toString('utf8'), inaccessibleBasePatch);
+  assert.equal(await fs.readFile(path.join(repositoryPath, 'hello.txt'), 'utf8'), 'existing local version\n');
+});
+
 test('creating an apply target sends the ready result to that new tree', async (context) => {
   const agent = await startAgent(context);
   const workspace = await fs.mkdtemp(path.join(temporaryRoot, 'patchwork-new-apply-tree-'));
@@ -1009,6 +1059,41 @@ test('only one bridge window survives, and an orphaned one closes itself', async
   assert.match(transport, /'patchwork-bridge',/, 'the window is named so it is reused, not duplicated');
   assert.match(transport, /new MessageChannel\(\)/, 'requests transfer a durable response port');
   assert.match(page, /event\.ports\?\.\[0\]/, 'the bridge replies through the transferred port');
+});
+
+test('branch discovery and export honor optional selection without changing the checkout', async (context) => {
+  const agent = await startAgent(context);
+  const repositoryPath = await createRepository(agent.root, 'multi-branch');
+  await runGit(repositoryPath, ['switch', '-c', 'feature/branch-search']);
+  await fs.writeFile(path.join(repositoryPath, 'feature.txt'), 'branch content\n');
+  await runGit(repositoryPath, ['add', 'feature.txt']);
+  await runGit(repositoryPath, ['commit', '-m', 'Feature branch']);
+  await runGit(repositoryPath, ['switch', 'main']);
+  const { stdout: headBefore } = await runGit(repositoryPath, ['rev-parse', 'HEAD']);
+  const input = { repositories: [{ path: repositoryPath }] };
+  const discovery = await agent.call('POST', '/v1/bundles/branches', input);
+  assert.equal(discovery.status, 200);
+  assert.deepEqual(discovery.payload.repositories[0].branches.map((branch) => branch.ref),
+    ['refs/heads/main', 'refs/heads/feature/branch-search']);
+  assert.equal(discovery.payload.repositories[0].branches[0].current, true);
+
+  const response = await fetch(`http://127.0.0.1:${agent.port}/v1/bundles/export`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${agent.config.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...input, branchSelections: [{
+      path: repositoryPath, refs: ['refs/heads/feature/branch-search'],
+    }] }),
+  });
+  assert.equal(response.status, 200);
+  const archive = new AdmZip(Buffer.from(await response.arrayBuffer()));
+  const repository = JSON.parse(archive.readAsText('manifest.json')).repositories[0];
+  assert.deepEqual(repository.includedBranches.map((branch) => branch.name),
+    ['main', 'feature/branch-search']);
+  const bundle = path.join(agent.root, 'selected-branches.bundle');
+  await fs.writeFile(bundle, archive.getEntry(repository.bundleFile).getData());
+  const { stdout: heads } = await runGit(agent.root, ['bundle', 'list-heads', bundle]);
+  assert.match(heads, /refs\/heads\/feature\/branch-search/);
+  assert.equal((await runGit(repositoryPath, ['rev-parse', 'HEAD'])).stdout, headBefore);
 });
 
 test('bundle export downloads only selected repositories without a task and preserves pending changes', async (context) => {

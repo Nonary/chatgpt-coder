@@ -154,6 +154,16 @@ class Api {
 
   task(taskId) { return this.get(`/v1/tasks/${encodeURIComponent(taskId)}`); }
 
+  inspectStandaloneResult(text) {
+    return this.post('/v1/results/inspect', { text }, { timeout: 300_000 });
+  }
+
+  applyStandaloneResult(text, targets) {
+    return this.post('/v1/results/apply', { text, targets }, { timeout: 600_000 });
+  }
+
+  exportBranches(input) { return this.post('/v1/bundles/branches', input); }
+
   exportBundle(input) {
     return this.post('/v1/bundles/export', input, {
       responseType: 'arraybuffer',

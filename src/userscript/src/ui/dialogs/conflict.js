@@ -35,7 +35,9 @@ function openConflictResolution({ shell, task, onSubmit }) {
     class: 'primary',
     onclick: async () => {
       submitButton.disabled = true;
-      status.textContent = 'Reapplying the saved result and packaging the resolution task…';
+      status.textContent = task.standaloneImport
+        ? 'Packaging the imported result and current repositories for resolution…'
+        : 'Reapplying the saved result and packaging the resolution task…';
       try {
         await onSubmit({
           model: modelSelect.value,
@@ -72,7 +74,9 @@ function openConflictResolution({ shell, task, onSubmit }) {
         h('label', { class: 'field', style: { flex: '1' } }, h('span', {}, 'Reasoning'), reasoningSelect),
       ),
       h('label', { class: 'field' }, h('span', {}, 'Additional instructions'), instructions),
-      h('p', { class: 'field-help' }, 'The follow-up carries the current dirty target, CONFLICTS.md, the original result patch, and the original attachments.'),
+      h('p', { class: 'field-help' }, task.standaloneImport
+        ? 'The resolution task carries all selected repositories, their current changes, CONFLICTS.md, and the original imported patches. Missing merge ancestry does not prevent manual resolution.'
+        : 'The follow-up carries the current dirty target, CONFLICTS.md, the original result patch, and the original attachments.'),
     ],
     footer: [
       status,

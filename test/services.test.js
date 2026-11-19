@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 // Git resolves symlinks in repository paths (including macOS /var).
@@ -530,6 +531,110 @@ test('outbound task packages are ZIP archives containing real Git bundles', asyn
   assert.ok(bundleHeads.includes(`${history.featureCommit} refs/heads/feature/history-only`));
   assert.ok(bundleHeads.includes(`${history.featureCommit} refs/tags/feature-history`));
   assert.ok(bundleHeads.includes(`${history.mainCommit} refs/heads/main`));
+});
+
+test('standalone exports include only the checkout by default and explicitly selected branch refs', async (context) => {
+  const root = await fs.mkdtemp(path.join(temporaryRoot, 'patchwork-export-branches-'));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repositoryPath = await createRepository(root);
+  const history = await createDivergentHistory(repositoryPath);
+  await runGit(repositoryPath, ['branch', 'feature/another', history.featureCommit]);
+  await runGit(repositoryPath, ['update-ref', 'refs/remotes/origin/tracked', history.featureCommit]);
+  await runGit(repositoryPath, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/tracked']);
+  const service = new GitService(root);
+  const listed = await service.branches(repositoryPath);
+  assert.equal(listed.branches[0].ref, 'refs/heads/main');
+  assert.equal(listed.branches[0].current, true);
+  assert.deepEqual(listed.branches.filter((branch) => branch.kind === 'remote').map((branch) => branch.ref),
+    ['refs/remotes/origin/tracked']);
+
+  const tasks = new TaskService(root);
+  await tasks.initialize();
+  const readExport = async (input) => {
+    const archive = new AdmZip(await tasks.exportBundle({ repositories: [{ path: repositoryPath }], ...input }));
+    const manifest = JSON.parse(archive.readAsText('manifest.json'));
+    const entry = manifest.repositories[0];
+    const bundle = path.join(root, `export-${crypto.randomUUID()}.bundle`);
+    await fs.writeFile(bundle, archive.getEntry(entry.bundleFile).getData());
+    const { stdout } = await runGit(root, ['bundle', 'list-heads', bundle]);
+    return { entry, heads: stdout };
+  };
+
+  const onlyCheckout = await readExport({});
+  assert.deepEqual(onlyCheckout.entry.includedBranches.map((branch) => branch.ref), ['refs/heads/main']);
+  assert.match(onlyCheckout.heads, /refs\/heads\/main/);
+  assert.doesNotMatch(onlyCheckout.heads, /feature\/history-only|feature\/another|refs\/remotes\/origin\/tracked/);
+
+  const extra = await readExport({ branchSelections: [{
+    path: repositoryPath,
+    refs: ['refs/heads/feature/history-only', 'refs/remotes/origin/tracked'],
+  }] });
+  assert.deepEqual(extra.entry.includedBranches.map((branch) => branch.ref),
+    ['refs/heads/main', 'refs/heads/feature/history-only', 'refs/remotes/origin/tracked']);
+  assert.match(extra.heads, /refs\/heads\/feature\/history-only/);
+  assert.match(extra.heads, /refs\/remotes\/origin\/tracked/);
+  assert.doesNotMatch(extra.heads, /refs\/heads\/feature\/another/);
+  assert.equal(extra.entry.baseCommit, history.mainCommit);
+
+  await assert.rejects(readExport({ branchSelections: [{ path: repositoryPath,
+    refs: ['--all'] }] }), /no longer available/);
+  await assert.rejects(readExport({ branchSelections: [{ path: root, refs: [] }] }),
+    /unknown or duplicate repository/);
+  await assert.rejects(readExport({ branchSelections: [{ path: repositoryPath, refs: [] },
+    { path: repositoryPath, refs: [] }] }), /unknown or duplicate repository/);
+});
+
+test('standalone exports preserve detached HEAD while offering other named branches', async (context) => {
+  const root = await fs.mkdtemp(path.join(temporaryRoot, 'patchwork-export-detached-'));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repositoryPath = await createRepository(root);
+  await runGit(repositoryPath, ['switch', '--detach', 'HEAD']);
+  await fs.writeFile(path.join(repositoryPath, 'detached.txt'), 'detached content\n');
+  await runGit(repositoryPath, ['add', 'detached.txt']);
+  await runGit(repositoryPath, ['commit', '-m', 'Detached export commit']);
+  const detachedCommit = (await runGit(repositoryPath, ['rev-parse', 'HEAD'])).stdout.trim();
+  const tasks = new TaskService(root);
+  await tasks.initialize();
+  const archive = new AdmZip(await tasks.exportBundle({
+    repositories: [{ path: repositoryPath }],
+    branchSelections: [{ path: repositoryPath, refs: ['refs/heads/main'] }],
+  }));
+  const repository = JSON.parse(archive.readAsText('manifest.json')).repositories[0];
+  assert.equal(repository.baseCommit, detachedCommit);
+  assert.deepEqual(repository.includedBranches.map((branch) => branch.ref), ['refs/heads/main']);
+  const bundle = path.join(root, 'detached-export.bundle');
+  await fs.writeFile(bundle, archive.getEntry(repository.bundleFile).getData());
+  const { stdout: heads } = await runGit(root, ['bundle', 'list-heads', bundle]);
+  assert.match(heads, /refs\/heads\/main/);
+  assert.ok(heads.includes(`${detachedCommit} HEAD`));
+});
+
+test('standalone export branch selection preserves dirty checkout snapshots', async (context) => {
+  const root = await fs.mkdtemp(path.join(temporaryRoot, 'patchwork-export-branch-snapshot-'));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repositoryPath = await createRepository(root);
+  const history = await createDivergentHistory(repositoryPath);
+  await fs.writeFile(path.join(repositoryPath, 'hello.txt'), 'pending change\n');
+  const before = (await runGit(repositoryPath, ['status', '--porcelain=v1'])).stdout;
+  const tasks = new TaskService(root);
+  await tasks.initialize();
+  const archive = new AdmZip(await tasks.exportBundle({
+    repositories: [{ path: repositoryPath }],
+    branchSelections: [{ path: repositoryPath, refs: ['refs/heads/feature/history-only'] }],
+  }));
+  const repository = JSON.parse(archive.readAsText('manifest.json')).repositories[0];
+  assert.equal(repository.snapshot, true);
+  assert.equal(repository.sourceHead, history.mainCommit);
+  const bundle = path.join(root, 'snapshot-export.bundle');
+  await fs.writeFile(bundle, archive.getEntry(repository.bundleFile).getData());
+  const { stdout: heads } = await runGit(root, ['bundle', 'list-heads', bundle]);
+  assert.match(heads, /refs\/heads\/feature\/history-only/);
+  assert.match(heads, /refs\/patchwork\/task-bundles/);
+  const clone = path.join(root, 'clone');
+  await runGit(root, ['clone', '--no-checkout', bundle, clone]);
+  await runGit(clone, ['checkout', repository.baseCommit]);
+  assert.equal(await fs.readFile(path.join(clone, 'hello.txt'), 'utf8'), 'pending change\n');
+  assert.equal((await runGit(repositoryPath, ['status', '--porcelain=v1'])).stdout, before);
 });
 
 test('bundle creation keeps a detached HEAD commit alongside repository refs', async (context) => {
@@ -1182,6 +1287,145 @@ test('coding tree repository resolution rejects more than one editable repositor
   );
 });
 
+test('dirty targets accept independent results without staging or discarding local work', async (context) => {
+  const root = await fs.mkdtemp(path.join(temporaryRoot, 'patchwork-dirty-compatible-'));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repositoryPath = await createRepository(root);
+  const tasks = new TaskService(path.join(root, 'data'));
+  await tasks.initialize();
+  const task = await tasks.createTask({
+    taskText: 'Change the greeting.', repositories: [{ path: repositoryPath }], autoApply: true,
+  });
+  await fs.writeFile(path.join(repositoryPath, 'hello.txt'), 'returned greeting\n');
+  const { stdout: patch } = await runGit(repositoryPath, ['diff', '--binary', '--', 'hello.txt']);
+  await runGit(repositoryPath, ['restore', 'hello.txt']);
+
+  await fs.writeFile(path.join(repositoryPath, 'staged.txt'), 'keep staged\n');
+  await runGit(repositoryPath, ['add', 'staged.txt']);
+  await fs.writeFile(path.join(repositoryPath, 'untracked.txt'), 'keep untracked\n');
+
+  const result = await ingestDownloadedText(new ResultService(tasks), tasks, task, plainTextResult(task, patch));
+  assert.equal(result.state, 'applied');
+  assert.deepEqual(result.result.conflicts || [], []);
+  assert.equal(await fs.readFile(path.join(repositoryPath, 'hello.txt'), 'utf8'), 'returned greeting\n');
+  assert.equal((await runGit(repositoryPath, ['diff', '--cached', '--name-only'])).stdout.trim(), 'staged.txt');
+  assert.equal(await fs.readFile(path.join(repositoryPath, 'untracked.txt'), 'utf8'), 'keep untracked\n');
+
+  const rolledBack = await new ResultService(tasks).rollback(task.taskId);
+  assert.equal(rolledBack.state, 'rolled-back');
+  assert.equal(await fs.readFile(path.join(repositoryPath, 'hello.txt'), 'utf8'), 'hello\n');
+  assert.equal((await runGit(repositoryPath, ['diff', '--cached', '--name-only'])).stdout.trim(), 'staged.txt');
+});
+
+test('a dirty file merges independent hunks and rollback preserves the existing edit', async (context) => {
+  const root = await fs.mkdtemp(path.join(temporaryRoot, 'patchwork-dirty-three-way-'));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repositoryPath = await createRepository(root);
+  const original = Array.from({ length: 14 }, (_, index) => `line ${index + 1}`).join('\n') + '\n';
+  await fs.writeFile(path.join(repositoryPath, 'hello.txt'), original);
+  await runGit(repositoryPath, ['add', 'hello.txt']);
+  await runGit(repositoryPath, ['commit', '-m', 'Add independent greeting lines']);
+  const tasks = new TaskService(path.join(root, 'data'));
+  await tasks.initialize();
+  const task = await tasks.createTask({
+    taskText: 'Change the first line.', repositories: [{ path: repositoryPath }], autoApply: true,
+  });
+  await fs.writeFile(path.join(repositoryPath, 'hello.txt'), original.replace('line 1\n', 'returned line\n'));
+  const { stdout: patch } = await runGit(repositoryPath, ['diff', '-U15', '--binary', '--', 'hello.txt']);
+  const local = original.replace('line 14\n', 'local line\n');
+  await fs.writeFile(path.join(repositoryPath, 'hello.txt'), local);
+
+  const result = await ingestDownloadedText(new ResultService(tasks), tasks, task, plainTextResult(task, patch));
+  assert.equal(result.state, 'applied');
+  assert.equal(await fs.readFile(path.join(repositoryPath, 'hello.txt'), 'utf8'),
+    local.replace('line 1\n', 'returned line\n'));
+  assert.match(result.result.appliedRepositories[0].appliedPatchPath, /merged/);
+
+  await new ResultService(tasks).rollback(task.taskId);
+  assert.equal(await fs.readFile(path.join(repositoryPath, 'hello.txt'), 'utf8'), local);
+});
+
+test('a result already present in a changed tree is accepted without reapplying or rolling it back', async (context) => {
+  const root = await fs.mkdtemp(path.join(temporaryRoot, 'patchwork-already-applied-'));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repositoryPath = await createRepository(root);
+  const tasks = new TaskService(path.join(root, 'data'));
+  await tasks.initialize();
+  const task = await tasks.createTask({
+    taskText: 'Change the greeting.', repositories: [{ path: repositoryPath }], autoApply: true,
+  });
+  await fs.writeFile(path.join(repositoryPath, 'hello.txt'), 'already returned\n');
+  const { stdout: patch } = await runGit(repositoryPath, ['diff', '--binary', '--', 'hello.txt']);
+  await fs.writeFile(path.join(repositoryPath, 'another-task.txt'), 'other work\n');
+  await runGit(repositoryPath, ['add', 'another-task.txt']);
+
+  const result = await ingestDownloadedText(new ResultService(tasks), tasks, task, plainTextResult(task, patch));
+  assert.equal(result.state, 'applied');
+  assert.equal(result.result.appliedRepositories[0].alreadyApplied, true);
+  assert.equal(await fs.readFile(path.join(repositoryPath, 'hello.txt'), 'utf8'), 'already returned\n');
+
+  await new ResultService(tasks).rollback(task.taskId);
+  assert.equal(await fs.readFile(path.join(repositoryPath, 'hello.txt'), 'utf8'), 'already returned\n');
+  assert.equal((await runGit(repositoryPath, ['diff', '--cached', '--name-only'])).stdout.trim(), 'another-task.txt');
+});
+
+test('dirty coding trees commit only returned files, not unrelated staged changes', async (context) => {
+  const root = await fs.mkdtemp(path.join(temporaryRoot, 'patchwork-dirty-tree-'));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repositoryPath = await createRepository(root);
+  const dataRoot = path.join(root, 'data');
+  const tasks = new TaskService(dataRoot);
+  const trees = new WorktreeService(dataRoot);
+  await Promise.all([tasks.initialize(), trees.initialize()]);
+  const tree = await trees.create(repositoryPath, 'Dirty tree');
+  const task = await tasks.createTask({
+    taskText: 'Change the greeting.', repositories: [{ path: tree.path }], tree, autoApply: true,
+  });
+  await fs.writeFile(path.join(tree.path, 'hello.txt'), 'generated greeting\n');
+  const { stdout: patch } = await runGit(tree.path, ['diff', '--binary', '--', 'hello.txt']);
+  await runGit(tree.path, ['restore', 'hello.txt']);
+  await fs.writeFile(path.join(tree.path, 'unrelated.txt'), 'other staged work\n');
+  await runGit(tree.path, ['add', 'unrelated.txt']);
+
+  const result = await ingestDownloadedText(new ResultService(tasks), tasks, task,
+    plainTextResult(task, patch, 'fix(greeting): commit only returned files'));
+  assert.equal(result.state, 'applied');
+  assert.deepEqual(result.result.commitDeferredRepositories, []);
+  assert.equal((await runGit(tree.path, ['log', '-1', '--pretty=%s'])).stdout.trim(),
+    'fix(greeting): commit only returned files');
+  assert.equal((await runGit(tree.path, ['show', '--pretty=format:', '--name-only', 'HEAD'])).stdout.trim(), 'hello.txt');
+  assert.equal((await runGit(tree.path, ['diff', '--cached', '--name-only'])).stdout.trim(), 'unrelated.txt');
+});
+
+test('coding trees defer commits rather than including local edits from the same file', async (context) => {
+  const root = await fs.mkdtemp(path.join(temporaryRoot, 'patchwork-overlap-tree-'));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repositoryPath = await createRepository(root);
+  const original = Array.from({ length: 14 }, (_, index) => `line ${index + 1}`).join('\n') + '\n';
+  await fs.writeFile(path.join(repositoryPath, 'hello.txt'), original);
+  await runGit(repositoryPath, ['add', 'hello.txt']);
+  await runGit(repositoryPath, ['commit', '-m', 'Add lines']);
+  const dataRoot = path.join(root, 'data');
+  const tasks = new TaskService(dataRoot);
+  const trees = new WorktreeService(dataRoot);
+  await Promise.all([tasks.initialize(), trees.initialize()]);
+  const tree = await trees.create(repositoryPath, 'Dirty overlap');
+  const task = await tasks.createTask({
+    taskText: 'Change the first line.', repositories: [{ path: tree.path }], tree, autoApply: true,
+  });
+  await fs.writeFile(path.join(tree.path, 'hello.txt'), original.replace('line 1\n', 'returned line\n'));
+  const { stdout: patch } = await runGit(tree.path, ['diff', '-U15', '--binary', '--', 'hello.txt']);
+  const local = original.replace('line 14\n', 'local line\n');
+  await fs.writeFile(path.join(tree.path, 'hello.txt'), local);
+
+  const result = await ingestDownloadedText(new ResultService(tasks), tasks, task, plainTextResult(task, patch));
+  assert.equal(result.state, 'applied');
+  assert.deepEqual(result.result.commitDeferredRepositories, [task.repositories[0].id]);
+  assert.equal((await runGit(tree.path, ['log', '-1', '--pretty=%s'])).stdout.trim(), 'Add lines');
+  assert.equal(await fs.readFile(path.join(tree.path, 'hello.txt'), 'utf8'),
+    local.replace('line 1\n', 'returned line\n'));
+});
+
 test('multi-repository apply preflights every repository before touching the first', async (context) => {
   const root = await fs.mkdtemp(path.join(temporaryRoot, 'patchwork-atomic-multi-apply-'));
   context.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -1363,7 +1607,7 @@ test('conflicting results remain in the tree and can be resubmitted with unstage
   const conflicted = await ingestDownloadedText(new ResultService(tasks), tasks, task, plainTextResult(task, patchBody, 'fix(greeting): change greeting'));
   assert.equal(conflicted.state, 'conflicted');
   assert.match(conflicted.error, /retry the saved result/i);
-  assert.deepEqual(conflicted.result.conflicts[0].files, []);
+  assert.deepEqual(conflicted.result.conflicts[0].files, ['hello.txt']);
   assert.equal(await fs.readFile(path.join(tree.path, 'hello.txt'), 'utf8'), 'newer coding tree version\n');
   await new ResultService(tasks).prepareConflictResolution(task.taskId);
   assert.match(await fs.readFile(path.join(tree.path, 'hello.txt'), 'utf8'), /<<<<<<<|>>>>>>>/);
@@ -2637,4 +2881,150 @@ test('plain-text task results require a valid Conventional Commit message in the
     ingestDownloadedText(new ResultService(tasks), tasks, task, responseText),
     /did not provide a commit message/i,
   );
+});
+
+test('task packages include chosen branches without moving their checkout or including unselected refs', async (context) => {
+  const root = await fs.mkdtemp(path.join(temporaryRoot, 'patchwork-task-branches-'));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repositoryPath = await createRepository(root);
+  const history = await createDivergentHistory(repositoryPath);
+  await runGit(repositoryPath, ['branch', 'feature/hidden', history.featureCommit]);
+  const tasks = new TaskService(path.join(root, 'data'));
+  await tasks.initialize();
+
+  const task = await tasks.createTask({
+    taskText: 'Compare the two selected branches.',
+    repositories: [{ path: repositoryPath }],
+    branchSelections: [{ path: repositoryPath, refs: ['refs/heads/feature/history-only'] }],
+  });
+  const archive = new AdmZip(task.packagePath);
+  const repository = JSON.parse(archive.readAsText('manifest.json')).repositories[0];
+  assert.equal(repository.baseCommit, history.mainCommit);
+  assert.deepEqual(task.repositories[0].includedBranches.map((branch) => branch.name),
+    ['main', 'feature/history-only']);
+  assert.deepEqual(repository.includedBranches.map((branch) => branch.ref),
+    ['refs/heads/main', 'refs/heads/feature/history-only']);
+  assert.match(archive.readAsText('AGENTS.md'), /includedBranches/);
+  const bundlePath = path.join(root, 'task-branches.bundle');
+  await fs.writeFile(bundlePath, archive.getEntry(repository.bundleFile).getData());
+  const { stdout: heads } = await runGit(root, ['bundle', 'list-heads', bundlePath]);
+  assert.match(heads, /refs\/heads\/feature\/history-only/);
+  assert.doesNotMatch(heads, /feature\/hidden/);
+  assert.equal((await runGit(repositoryPath, ['rev-parse', 'HEAD'])).stdout.trim(), history.mainCommit);
+
+  const defaultTask = await tasks.createTask({
+    taskText: 'Only the checkout.', repositories: [{ path: repositoryPath }],
+  });
+  const defaultArchive = new AdmZip(defaultTask.packagePath);
+  const defaultEntry = JSON.parse(defaultArchive.readAsText('manifest.json')).repositories[0];
+  assert.deepEqual(defaultEntry.includedBranches.map((branch) => branch.ref), ['refs/heads/main']);
+  const defaultBundle = path.join(root, 'task-default.bundle');
+  await fs.writeFile(defaultBundle, defaultArchive.getEntry(defaultEntry.bundleFile).getData());
+  const { stdout: defaultHeads } = await runGit(root, ['bundle', 'list-heads', defaultBundle]);
+  assert.doesNotMatch(defaultHeads, /feature\/history-only|feature\/hidden/);
+});
+
+test('standalone import applies a result without a task record or matching source base', async (context) => {
+  const root = await fs.mkdtemp(path.join(temporaryRoot, 'patchwork-import-no-task-'));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repositoryPath = await createRepository(root);
+  await fs.writeFile(path.join(repositoryPath, 'hello.txt'), 'standalone result\n');
+  const patch = (await runGit(repositoryPath, ['diff', '--binary', 'HEAD', '--', 'hello.txt'])).stdout;
+  await fs.writeFile(path.join(repositoryPath, 'hello.txt'), 'hello\n');
+  await fs.writeFile(path.join(repositoryPath, 'unrelated.txt'), 'staged user work\n');
+  await runGit(repositoryPath, ['add', 'unrelated.txt']);
+  const beforeHead = (await runGit(repositoryPath, ['rev-parse', 'HEAD'])).stdout.trim();
+  const encodeResult = (items) => `PATCHWORK_RESULT_V1\n${JSON.stringify({
+    schemaVersion: 2, transport: 'plain-text-base64',
+    taskId: 'no-longer-present', status: 'completed', summary: 'Standalone change',
+    commitMessage: 'feat(import): apply returned patch', repositories: items,
+  })}\nPATCHWORK_RESULT_END`;
+  const text = encodeResult([{ id: 'source-repo-unknown', baseCommit: 'not-available',
+    patchEncoding: 'base64', patch: Buffer.from(patch).toString('base64') }]);
+  const service = new ResultService(null);
+  const preview = service.inspectStandalone(text);
+  assert.equal(preview.repositories[0].changed, true);
+  assert.equal(preview.repositories[0].baseCommit, 'not-available');
+  const applied = await service.applyStandalone(text,
+    [{ id: 'source-repo-unknown', path: repositoryPath }]);
+  assert.equal(applied.repositories[0].applyMode, 'direct');
+  assert.equal(await fs.readFile(path.join(repositoryPath, 'hello.txt'), 'utf8'), 'standalone result\n');
+  assert.equal((await runGit(repositoryPath, ['rev-parse', 'HEAD'])).stdout.trim(), beforeHead);
+  assert.match((await runGit(repositoryPath, ['diff', '--cached', '--name-only'])).stdout, /unrelated\.txt/);
+  const repeated = await service.applyStandalone(text,
+    [{ id: 'source-repo-unknown', path: repositoryPath }]);
+  assert.equal(repeated.repositories[0].applyMode, 'already-applied');
+  assert.equal(await fs.readFile(path.join(repositoryPath, 'unrelated.txt'), 'utf8'), 'staged user work\n');
+  await assert.rejects(service.applyStandalone(text, []), /Choose a local repository/);
+});
+
+test('standalone import preserves every target and original patch when a three-way merge conflicts', async (context) => {
+  const root = await fs.mkdtemp(path.join(temporaryRoot, 'patchwork-import-conflict-'));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const first = await createRepository(root);
+  const second = await createRepository(path.join(root, 'other'));
+  await fs.writeFile(path.join(first, 'hello.txt'), 'first imported change\n');
+  const firstPatch = (await runGit(first, ['diff', '--binary', 'HEAD', '--', 'hello.txt'])).stdout;
+  await fs.writeFile(path.join(first, 'hello.txt'), 'hello\n');
+  await fs.writeFile(path.join(second, 'hello.txt'), 'incoming change\n');
+  const secondPatch = (await runGit(second, ['diff', '--binary', 'HEAD', '--', 'hello.txt'])).stdout;
+  await fs.writeFile(path.join(second, 'hello.txt'), 'existing local work\n');
+  const text = `PATCHWORK_RESULT_V1\n${JSON.stringify({
+    schemaVersion: 2, transport: 'plain-text-base64', taskId: 'missing-original-task',
+    status: 'completed', summary: 'Apply two changes',
+    commitMessage: 'fix(import): preserve source patches for recovery',
+    repositories: [
+      { id: 'source-one', baseCommit: 'unavailable', patchEncoding: 'base64', patch: Buffer.from(firstPatch).toString('base64') },
+      { id: 'source-two', baseCommit: 'unavailable', patchEncoding: 'base64', patch: Buffer.from(secondPatch).toString('base64') },
+    ],
+  })}\nPATCHWORK_RESULT_END`;
+  const tasks = new TaskService(path.join(root, 'data'));
+  const service = new ResultService(tasks);
+  const result = await service.applyStandalone(text, [
+    { id: 'source-one', path: first }, { id: 'source-two', path: second },
+  ]);
+  assert.equal(result.status, 'conflicted');
+  assert.equal(result.repositories.length, 0, 'no target was applied before the conflict');
+  assert.equal(result.conflictTask.state, 'conflicted');
+  assert.equal(result.conflictTask.standaloneImport, true);
+  assert.equal(result.conflictTask.result.patches.length, 2);
+  assert.equal(result.conflictTask.result.conflicts.length, 1);
+  assert.equal(result.conflictTask.result.conflicts[0].repositoryId,
+    result.conflictTask.result.patches.find((patch) => patch.sourceRepositoryId === 'source-two').id);
+  assert.equal(await fs.readFile(path.join(first, 'hello.txt'), 'utf8'), 'hello\n');
+  assert.equal(await fs.readFile(path.join(second, 'hello.txt'), 'utf8'), 'existing local work\n');
+  for (const [sourceId, sourcePatch] of [['source-one', firstPatch], ['source-two', secondPatch]]) {
+    const saved = result.conflictTask.result.patches.find((patch) => patch.sourceRepositoryId === sourceId);
+    assert.ok(saved);
+    assert.equal(await fs.readFile(saved.localPath, 'utf8'), sourcePatch);
+  }
+  assert.equal((await tasks.getTask(result.conflictTask.taskId)).state, 'conflicted');
+});
+
+test('standalone result import rejects invalid mappings and preflights all repositories before applying', async (context) => {
+  const root = await fs.mkdtemp(path.join(temporaryRoot, 'patchwork-import-preflight-'));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const first = await createRepository(root);
+  const second = await createRepository(path.join(root, 'other'));
+  await fs.writeFile(path.join(first, 'hello.txt'), 'new first\n');
+  const valid = (await runGit(first, ['diff', '--binary', 'HEAD', '--', 'hello.txt'])).stdout;
+  await fs.writeFile(path.join(first, 'hello.txt'), 'hello\n');
+  const invalid = valid.replace('-hello\n+new first\n', '-different old content\n+new second\n');
+  const text = `PATCHWORK_RESULT_V1\n${JSON.stringify({
+    schemaVersion: 2, transport: 'plain-text-base64', taskId: 'lost-task',
+    status: 'completed', commitMessage: 'fix(import): change two repositories',
+    repositories: [
+      { id: 'one', baseCommit: 'absent', patchEncoding: 'base64', patch: Buffer.from(valid).toString('base64') },
+      { id: 'two', baseCommit: 'absent', patchEncoding: 'base64', patch: Buffer.from(invalid).toString('base64') },
+    ],
+  })}\nPATCHWORK_RESULT_END`;
+  const service = new ResultService(null);
+  await assert.rejects(service.applyStandalone(text, [{ id: 'one', path: first }, { id: 'two', path: first }]),
+    /different repository/);
+  await assert.rejects(service.applyStandalone(text, [{ id: 'one', path: first }, { id: 'two', path: second }]),
+    /Cannot safely apply/);
+  assert.equal(await fs.readFile(path.join(first, 'hello.txt'), 'utf8'), 'hello\n');
+  assert.equal(await fs.readFile(path.join(second, 'hello.txt'), 'utf8'), 'hello\n');
+  const duplicate = text.replace('"id":"two"', '"id":"one"');
+  assert.throws(() => service.inspectStandalone(duplicate), /duplicate repository ids/);
 });

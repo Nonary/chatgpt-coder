@@ -7,6 +7,8 @@ const { Shell } = require('./ui/shell');
 const { Store, writePreference } = require('./store');
 const { h, replace } = require('./ui/dom');
 const { openConflictResolution } = require('./ui/dialogs/conflict');
+const { openBundleExport } = require('./ui/dialogs/bundle-export');
+const { openStandaloneImport } = require('./ui/dialogs/standalone-import');
 const { openRepositoryPicker } = require('./ui/dialogs/repository-picker');
 const { openSkillDrawer } = require('./ui/dialogs/skills');
 const { renderComposer, NEW_PROJECT_VALUE, NEW_TREE_VALUE } = require('./ui/views/composer');
@@ -142,6 +144,7 @@ class App {
     this.shell.render(
       'tasks',
       active ? null : h('button', { class: 'primary wide', onclick: () => this.actions.showComposer() }, '＋ New task'),
+      active ? null : h('button', { class: 'secondary wide', onclick: () => this.actions.importStandaloneResult() }, 'Import result without task'),
       ...(active
         ? renderTaskDetail(this, active, { followUpComposer })
         : composer ? [composer] : renderComposer(this)),
@@ -509,6 +512,7 @@ class App {
           const paths = repositories.map((repository) => repository.path);
           app.setRepositoryScope(paths, { reason: 'silent' });
           app.store.setComposer({
+            branchSelections: [],
             repositories: repositories.map((repository, index) => ({
               ...repository,
               access: selection.repositories[index].access,
@@ -638,6 +642,30 @@ class App {
         return app.refreshProjects(showErrors).then(() => app.renderActiveView());
       },
 
+      chooseTaskBranches() {
+        const { composer } = app.store.state;
+        if (!composer.repositories.length) {
+          app.toast('Add at least one Git repository before choosing branches.', true);
+          return null;
+        }
+        if (composer.treeSelection) {
+          app.toast('Additional branches are supported for current checkouts, not coding trees.', true);
+          return null;
+        }
+        const input = createTaskInput(composer);
+        return openBundleExport({
+          shell: app.shell,
+          api: app.api,
+          input: { repositories: input.repositories, submodules: input.submodules },
+          initialSelections: composer.branchSelections,
+          onChoose: (branchSelections) => {
+            // The agent always includes the checkout; only extras are stored.
+            app.store.setComposer({ branchSelections: branchSelections.filter((entry) => entry.refs.length) });
+            app.renderActiveView();
+          },
+        });
+      },
+
       exportBundle() {
         const { composer } = app.store.state;
         const input = createTaskInput(composer);
@@ -645,23 +673,30 @@ class App {
           app.toast('Add at least one Git repository.', true);
           return null;
         }
-        return app.run(async () => {
-          const buffer = await app.api.exportBundle({
-            repositories: input.repositories,
-            submodules: input.submodules,
-            treeId: input.treeId,
-            includeIac: input.includeIac,
-          });
-          const url = URL.createObjectURL(new Blob([buffer], { type: 'application/zip' }));
-          const link = h('a', { href: url, download: 'patchwork-repositories.zip' });
-          try {
-            document.body.append(link);
-            link.click();
-          } finally {
-            link.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 60_000);
-          }
-        }, { success: 'Repository bundle exported.', failure: 'The repository bundle could not be exported.' });
+        const exportInput = {
+          repositories: input.repositories,
+          submodules: input.submodules,
+          treeId: input.treeId,
+          includeIac: input.includeIac,
+        };
+        return openBundleExport({
+          shell: app.shell,
+          api: app.api,
+          input: exportInput,
+          initialSelections: composer.branchSelections,
+          onExport: (branchSelections) => app.run(async () => {
+            const buffer = await app.api.exportBundle({ ...exportInput, branchSelections });
+            const url = URL.createObjectURL(new Blob([buffer], { type: 'application/zip' }));
+            const link = h('a', { href: url, download: 'patchwork-repositories.zip' });
+            try {
+              document.body.append(link);
+              link.click();
+            } finally {
+              link.remove();
+              setTimeout(() => URL.revokeObjectURL(url), 60_000);
+            }
+          }, { success: 'Repository bundle exported.', failure: 'The repository bundle could not be exported.' }),
+        });
       },
 
       async createTask({ submit = true } = {}) {
@@ -820,6 +855,43 @@ class App {
         const task = app.store.task(taskId);
         if (!task?.packagePath) return;
         app.run(() => app.api.reveal(task.packagePath), { success: 'Opened the task package folder.' });
+      },
+
+      importStandaloneResult() {
+        const input = h('input', { type: 'file', accept: '.txt,text/plain', style: { display: 'none' } });
+        input.addEventListener('change', async () => {
+          const file = input.files?.[0];
+          if (!file) return;
+          try {
+            const text = await file.text();
+            const preview = await app.api.inspectStandaloneResult(text);
+            openStandaloneImport({
+              shell: app.shell,
+              api: app.api,
+              preview,
+              text,
+              knownRepositories: app.store.state.repositories,
+              onApplied: async (resultText, targets) => {
+                const result = await app.api.applyStandaloneResult(resultText, targets);
+                if (result.conflictTask) {
+                  app.store.upsertTask(result.conflictTask);
+                  app.renderActiveView();
+                  return result;
+                }
+                await app.refreshSourcePaths(targets.map((target) => target.path)
+                  .filter((path) => app.store.state.repositoryScopePaths.includes(path)))
+                  .catch(() => {});
+                app.renderActiveView();
+                app.toast(`Imported result into ${result.repositories.length} local repositor${result.repositories.length === 1 ? 'y' : 'ies'}.`);
+                return result;
+              },
+              onResolve: (taskId) => app.actions.resolveConflict(taskId),
+            });
+          } catch (error) {
+            app.toast(`Cannot import result: ${error.message}`, true);
+          }
+        });
+        input.click();
       },
 
       importResult(taskId) {

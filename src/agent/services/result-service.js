@@ -127,21 +127,80 @@ function requireTaskRepository(task, repositoryId) {
   return repository;
 }
 
-async function matchesPackagedState(repository, current) {
-  if (repository.isSnapshot) {
-    if (current.baseCommit !== repository.sourceHead) return false;
-    return (await fingerprintRepository(repository.path)) === repository.snapshotFingerprint;
+async function patchAlreadyApplied(repositoryPath, patchPath) {
+  try {
+    await runGit(repositoryPath, ['apply', '--reverse', '--check', '--binary', patchPath]);
+    return true;
+  } catch {
+    return false;
   }
-  return current.baseCommit === repository.baseCommit && current.isClean;
+}
+
+// Git's index and working tree need not match when a result returns. Use a
+// separate index to test a real three-way merge against the *current working
+// files* without staging, resetting, or overwriting the user's changes.
+async function mergePatchAgainstWorkingTree(repository, current, patchPath, outputPath) {
+  const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'patchwork-apply-check-'));
+  const env = { ...process.env, GIT_INDEX_FILE: path.join(scratch, 'index') };
+  try {
+    await runGit(repository.path, current.hasHead
+      ? ['read-tree', 'HEAD'] : ['read-tree', '--empty'], { env });
+    await runGit(repository.path, ['add', '-A', '--', '.'], { env });
+    const { stdout: before } = await runGit(repository.path, ['write-tree'], { env });
+    try {
+      await runGit(repository.path, ['apply', '--cached', '--3way', '--binary', patchPath], { env });
+    } catch (error) {
+      const { stdout: unmerged } = await runGit(repository.path, ['ls-files', '-u', '-z'], { env });
+      const files = [...new Set(unmerged.split('\0').filter(Boolean).map((entry) => entry.split('\t').at(-1)))];
+      if (files.length) throw new ApplyConflictError(repository, error, false, files);
+      throw new Error(`${repository.name} could not safely apply the result: ${error.message}`);
+    }
+    const { stdout: after } = await runGit(repository.path, ['write-tree'], { env });
+    const { stdout: delta } = await runGit(repository.path, [
+      'diff', '--binary', before.trim(), after.trim(), '--', '.',
+    ], { maxBuffer: MAX_PATCH_BYTES * 2 });
+    if (Buffer.byteLength(delta, 'utf8') > MAX_PATCH_BYTES) {
+      throw new Error(`${repository.name} merged result exceeds the patch size limit.`);
+    }
+    await fs.mkdir(path.dirname(outputPath), { recursive: true });
+    await fs.writeFile(outputPath, delta);
+    if (delta) await checkPatch(repository.path, outputPath);
+    return delta.length > 0;
+  } finally {
+    await fs.rm(scratch, { recursive: true, force: true });
+  }
+}
+
+async function changedPaths(repositoryPath) {
+  const [{ stdout: working }, { stdout: staged }, { stdout: untracked }] = await Promise.all([
+    runGit(repositoryPath, ['diff', '--name-only', '--no-renames', '-z', 'HEAD', '--', '.']),
+    runGit(repositoryPath, ['diff', '--cached', '--name-only', '--no-renames', '-z', '--', '.']),
+    runGit(repositoryPath, ['ls-files', '--others', '--exclude-standard', '-z']),
+  ]);
+  return new Set([working, staged, untracked].flatMap((value) => value.split('\0').filter(Boolean)));
+}
+
+async function pathsInPatch(repositoryPath, patchPath) {
+  const { stdout } = await runGit(repositoryPath, ['apply', '--numstat', '-z', '--binary', patchPath]);
+  const entries = stdout.split('\0');
+  const paths = [];
+  for (let i = 0; i < entries.length && entries[i]; i += 1) {
+    const record = entries[i].match(/^(?:\d+|-)\t(?:\d+|-)\t([\s\S]*)$/);
+    if (!record) throw new Error('Could not determine the files changed by the result patch.');
+    if (record[1]) paths.push(record[1]);
+    else paths.push(entries[++i], entries[++i]); // -z uses separate old/new names for renames.
+  }
+  return [...new Set(paths.filter(Boolean))];
 }
 
 class ApplyConflictError extends Error {
-  constructor(repository, error, applyAttempted = false) {
+  constructor(repository, error, applyAttempted = false, files = []) {
     super(String(error?.message || error || 'The patch did not apply cleanly.'));
     this.name = 'ApplyConflictError';
     this.repository = repository;
     this.applyAttempted = Boolean(applyAttempted);
     this.originalError = error instanceof Error ? error : new Error(this.message);
+    this.files = files;
   }
 }
 
@@ -150,6 +209,237 @@ class ResultService {
     this.taskService = taskService;
     this.onEvent = onEvent;
     this.activeTaskMutations = new Set();
+  }
+
+  // Standalone imports do not depend on a saved task, its original checkout,
+  // or the availability of the base commit. The operator maps each changed
+  // patch to a local repository before anything is written.
+  inspectStandalone(text) {
+    const manifest = parsePlainTextResult(text);
+    if (manifest.status !== 'completed') {
+      throw new Error(`This Patchwork result has status: ${manifest.status}`);
+    }
+    validateCommitMessage(manifest.commitMessage);
+    if (!manifest.repositories.length) throw new Error('This result contains no repositories.');
+    const seen = new Set();
+    const repositories = manifest.repositories.map((item) => {
+      if (!item || typeof item.id !== 'string' || item.id.length > 120
+        || !/^[a-z0-9._-]+$/i.test(item.id) || seen.has(item.id)) throw new Error('This result has invalid or duplicate repository ids.');
+      seen.add(item.id);
+      if (manifest.transport !== LEGACY_RESULT_TRANSPORT && item.patchEncoding !== 'base64') {
+        throw new Error(`${item.id} does not use base64 patch encoding.`);
+      }
+      const patch = manifest.transport === LEGACY_RESULT_TRANSPORT
+        ? Buffer.from(item.patch, 'utf8') : decodePatch(item.patch, item.id);
+      if (patch.length > MAX_PATCH_BYTES) throw new Error(`${item.id} exceeds the 64 MB patch limit.`);
+      return {
+        id: item.id,
+        baseCommit: typeof item.baseCommit === 'string' ? item.baseCommit : null,
+        changed: patch.length > 0,
+        bytes: patch.length,
+      };
+    });
+    return { taskId: manifest.taskId, summary: String(manifest.summary || ''), repositories };
+  }
+
+  // Keep a failed taskless import in the same task/result format used by the
+  // existing conflict-resolution flow. Source IDs and base SHAs can belong to
+  // another machine, so associate the saved patches with the chosen targets.
+  async saveStandaloneConflict(manifest, result, targets, conflict) {
+    const task = await this.taskService.createTask({
+      taskText: `Resolve an imported Patchwork result without its original task.\n\n${result.summary || 'Apply the changes in the attached result patches.'}`,
+      repositories: targets.map(({ repository }) => ({ path: repository.path })),
+      autoApply: false,
+    });
+    const patchDirectory = path.join(this.taskService.taskDirectory(task.taskId), 'result', 'patches');
+    await fs.mkdir(patchDirectory, { recursive: true });
+    const patches = [];
+    for (const target of targets) {
+      const repository = task.repositories.find((item) => item.path === target.repository.path);
+      const source = manifest.repositories.find((item) => item.id === target.id);
+      const body = manifest.transport === LEGACY_RESULT_TRANSPORT
+        ? Buffer.from(source.patch, 'utf8') : decodePatch(source.patch, target.id);
+      const localPath = path.join(patchDirectory, `${repository.id}.patch`);
+      await fs.writeFile(localPath, body);
+      const stats = await inspectPatch(repository.path, localPath).catch(() => ({
+        stat: 'Imported patch (manual conflict resolution needed)', numstat: '',
+      }));
+      patches.push({
+        id: repository.id,
+        name: repository.name,
+        baseCommit: repository.baseCommit,
+        sourceRepositoryId: target.id,
+        sourceBaseCommit: source.baseCommit || null,
+        localPath,
+        ...stats,
+        applyMode: target.id === conflict.id ? 'conflict' : 'pending',
+        preview: body.toString('utf8', 0, 200_000),
+        previewTruncated: body.length > 200_000,
+      });
+    }
+    const conflictedRepository = task.repositories.find((item) => item.path === conflict.repository.path);
+    const error = `Cannot safely apply ${conflict.id} to ${conflict.repository.name}: ${conflict.error.message}`;
+    const saved = await this.taskService.transitionTask(task.taskId, ['prepared'], {
+      state: 'conflicted',
+      standaloneImport: true,
+      error: `${error}. No changes were applied. Resolve the imported result in a new chat to preserve both versions.`,
+      result: {
+        summary: result.summary,
+        commitMessage: validateCommitMessage(manifest.commitMessage),
+        patches,
+        conflicts: [{
+          repositoryId: conflictedRepository.id,
+          repositoryName: conflictedRepository.name,
+          files: conflict.files || [],
+          error,
+          applyAttempted: false,
+        }],
+      },
+    }, 'save its standalone import conflict');
+    try {
+      await this.onEvent({ type: 'task-conflicted', task: saved, message: saved.error });
+    } catch {
+      // A notification failure must not lose the saved recovery task.
+    }
+    return saved;
+  }
+
+  async applyStandalone(text, targets) {
+    if (this.standaloneImportActive) throw new Error('Another result import is already running.');
+    this.standaloneImportActive = true;
+    let scratch = null;
+    try {
+      scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'patchwork-standalone-'));
+      const result = this.inspectStandalone(text);
+      if (!Array.isArray(targets)) throw new Error('Choose repositories for the imported result.');
+      const mappings = new Map();
+      for (const entry of targets) {
+        if (!entry || typeof entry.id !== 'string' || typeof entry.path !== 'string'
+          || !entry.path.trim() || mappings.has(entry.id)
+          || !result.repositories.some((repository) => repository.id === entry.id && repository.changed)) {
+          throw new Error('The imported result contains an invalid or duplicate target mapping.');
+        }
+        mappings.set(entry.id, entry.path);
+      }
+      const plan = [];
+      const usedPaths = new Set();
+      const manifest = parsePlainTextResult(text);
+      const selectedTargets = [];
+      // Validate *all* target mappings before deciding whether to create a
+      // recovery task. Nothing should be applied or persisted for bad mappings.
+      for (const entry of result.repositories) {
+        if (!entry.changed) continue;
+        const targetPath = mappings.get(entry.id);
+        if (!targetPath) throw new Error(`Choose a local repository for ${entry.id}.`);
+        const repository = await inspectRepository(targetPath);
+        if (usedPaths.has(repository.path)) {
+          throw new Error('Map each changed patch to a different repository.');
+        }
+        usedPaths.add(repository.path);
+        const unmerged = await listConflictedFiles(repository.path);
+        if (unmerged.length) {
+          throw new Error(`${repository.name} has unresolved merge conflicts. Resolve those before importing.`);
+        }
+        selectedTargets.push({ id: entry.id, repository });
+      }
+
+      let conflict = null;
+      for (const target of selectedTargets) {
+        const { id, repository } = target;
+        const item = manifest.repositories.find((value) => value.id === id);
+        const patch = manifest.transport === LEGACY_RESULT_TRANSPORT
+          ? Buffer.from(item.patch, 'utf8') : decodePatch(item.patch, id);
+        const originalPath = path.join(scratch, `${id}.patch`);
+        await fs.writeFile(originalPath, patch);
+        let appliedPath = originalPath;
+        let applyMode = 'direct';
+        let changed = true;
+        try {
+          await checkPatch(repository.path, originalPath);
+        } catch (error) {
+          if (await patchAlreadyApplied(repository.path, originalPath)) {
+            applyMode = 'already-applied';
+            changed = false;
+          } else {
+            const mergedPath = path.join(scratch, `${id}-merged.patch`);
+            try {
+              changed = await mergePatchAgainstWorkingTree(repository, repository, originalPath, mergedPath);
+              if (changed) {
+                appliedPath = mergedPath;
+                applyMode = 'three-way';
+              } else {
+                applyMode = 'already-applied';
+              }
+            } catch (mergeError) {
+              if (!this.taskService) {
+                throw new Error(`Cannot safely apply ${id} to ${repository.name}: ${mergeError.message}. `
+                  + 'This import does not require the original task or base commit, but the patch must apply cleanly '
+                  + 'or Git must have the original file blobs for a three-way merge. No files were changed.');
+              }
+              conflict = {
+                ...target, error: mergeError,
+                files: mergeError instanceof ApplyConflictError ? mergeError.files : [],
+              };
+              break;
+            }
+          }
+        }
+        plan.push({ id, repository, appliedPath, applyMode, changed });
+      }
+      if (conflict) {
+        const conflictTask = await this.saveStandaloneConflict(manifest, result, selectedTargets, conflict);
+        return { status: 'conflicted', summary: result.summary, conflictTask, repositories: [] };
+      }
+
+      // All repositories are preflighted before modifying any working tree.
+      const applied = [];
+      let failedItem = null;
+      try {
+        for (const item of plan) {
+          if (!item.changed) continue;
+          try {
+            await applyPatch(item.repository.path, item.appliedPath);
+          } catch (error) {
+            failedItem = item;
+            throw error;
+          }
+          applied.push(item);
+        }
+      } catch (error) {
+        const rollbackFailures = [];
+        for (const item of applied.reverse()) {
+          try {
+            await applyPatch(item.repository.path, item.appliedPath, { reverse: true });
+          } catch (rollbackError) {
+            rollbackFailures.push(`${item.repository.name}: ${rollbackError.message}`);
+          }
+        }
+        if (!rollbackFailures.length && failedItem && this.taskService) {
+          const conflictTask = await this.saveStandaloneConflict(manifest, result, selectedTargets, {
+            id: failedItem.id, repository: failedItem.repository, error, files: [],
+          });
+          return { status: 'conflicted', summary: result.summary, conflictTask, repositories: [] };
+        }
+        throw new Error(`Standalone import failed: ${error.message}` + (rollbackFailures.length
+          ? `. Manual review required: could not undo changes in ${rollbackFailures.join('; ')}`
+          : '. Earlier patches were reversed.'));
+      }
+      const repositories = plan.map(({ id, repository, applyMode }) => ({
+        id, path: repository.path, name: repository.name, applyMode,
+      }));
+      try {
+        await this.onEvent({
+          type: 'standalone-result-applied',
+          message: `Imported Patchwork result into ${repositories.length} local repositor${repositories.length === 1 ? 'y' : 'ies'}.`,
+        });
+      } catch {
+        // A notification failure cannot undo a completed filesystem import.
+      }
+      return { summary: result.summary, repositories };
+    } finally {
+      if (scratch) await fs.rm(scratch, { recursive: true, force: true }).catch(() => {});
+      this.standaloneImportActive = false;
+    }
   }
 
   async ingestTextFile(taskId, downloadedPath) {
@@ -356,22 +646,17 @@ class ResultService {
         previews.push({ ...patch, name: repository.name, stat: 'No changes', numstat: '', preview: '' });
         continue;
       }
-      const current = await inspectRepository(repository.path);
-      const exactState = await matchesPackagedState(repository, current);
-      let stats;
+      const unmerged = await listConflictedFiles(repository.path);
+      const stats = await inspectPatch(repository.path, patch.localPath);
       let applyMode = 'direct';
-      if (exactState) {
-        stats = await checkPatch(repository.path, patch.localPath);
+      if (unmerged.length) {
+        applyMode = 'conflict';
       } else {
-        stats = await inspectPatch(repository.path, patch.localPath);
-        if (!current.isClean) {
-          applyMode = 'conflict';
-        } else {
-          try {
-            await checkPatch(repository.path, patch.localPath);
-          } catch {
-            applyMode = 'three-way';
-          }
+        try {
+          await checkPatch(repository.path, patch.localPath);
+        } catch {
+          applyMode = await patchAlreadyApplied(repository.path, patch.localPath)
+            ? 'already-applied' : 'three-way';
         }
       }
       previews.push({
@@ -576,6 +861,7 @@ class ResultService {
 
     const applied = [];
     const committed = [];
+    const commitDeferredRepositories = [];
     const applicationContexts = new Map();
     const appliedRepositories = [];
     try {
@@ -611,7 +897,7 @@ class ResultService {
               await checkPatch(repository.path, effectivePatch.localPath);
             }
           } catch (error) {
-            throw new ApplyConflictError(repository, error, false);
+            throw new Error(`${repository.name} follow-up cannot be applied safely: ${error.message}`);
           }
           plan.push({
             repository,
@@ -619,43 +905,47 @@ class ResultService {
             applyMode: 'direct',
             replacement: true,
             indexApplied: Boolean(replacement.appliedState.indexApplied),
-            wasClean: current.isClean,
-            headBefore: current.baseCommit,
+            changedBefore: task.treeId && !current.isClean ? await changedPaths(repository.path) : null,
           });
           continue;
         }
 
-        const exactState = await matchesPackagedState(repository, current);
-        if (!exactState && !current.isClean) {
-          const previousConflict = task.result.conflicts?.find((item) => item.repositoryId === repository.id);
+        const unmerged = await listConflictedFiles(repository.path);
+        if (unmerged.length) {
           throw new ApplyConflictError(repository, new Error(
-            `${repository.name} has new uncommitted or unmerged changes since this task was packaged.`,
-          ), previousConflict?.applyAttempted === true);
+            `${repository.name} has unresolved Git merge conflicts.`,
+          ), false, unmerged);
         }
 
         let applyMode = 'direct';
+        let patchToApply = effectivePatch;
         try {
           await checkPatch(repository.path, effectivePatch.localPath);
         } catch (error) {
-          if (exactState) throw new ApplyConflictError(repository, error, false);
-          applyMode = 'three-way';
-          try {
-            await runGit(repository.path, [
-              'apply', '--check', '--3way', '--binary', effectivePatch.localPath,
-            ]);
-          } catch (threeWayError) {
-            throw new ApplyConflictError(repository, threeWayError, false);
+          if (await patchAlreadyApplied(repository.path, effectivePatch.localPath)) {
+            applicationContexts.get(repository.id).alreadyApplied = true;
+            continue;
           }
+          // A changed HEAD or working tree is not itself a conflict. Merge
+          // against a disposable index, and only report a conflict when Git
+          // actually produces unmerged entries in that index.
+          const mergedPath = path.join(path.dirname(patch.localPath), 'merged', `${repository.id}.patch`);
+          const hasDelta = await mergePatchAgainstWorkingTree(repository, current, effectivePatch.localPath, mergedPath);
+          if (!hasDelta) {
+            applicationContexts.get(repository.id).alreadyApplied = true;
+            continue;
+          }
+          patchToApply = { ...effectivePatch, localPath: mergedPath };
+          applyMode = 'merged';
         }
 
         plan.push({
           repository,
-          patch: effectivePatch,
+          patch: patchToApply,
           applyMode,
           replacement: false,
-          indexApplied: applyMode === 'three-way',
-          wasClean: current.isClean,
-          headBefore: current.baseCommit,
+          indexApplied: false,
+          changedBefore: task.treeId && !current.isClean ? await changedPaths(repository.path) : null,
         });
       }
 
@@ -663,15 +953,10 @@ class ResultService {
         try {
           await applyPatch(item.repository.path, item.patch.localPath, item.replacement
             ? { index: item.indexApplied }
-            : item.applyMode === 'three-way'
-              ? { threeWay: true, index: true }
-              : {});
+            : {});
         } catch (error) {
-          if (item.wasClean && item.headBefore) {
-            await runGit(item.repository.path, ['reset', '--hard', item.headBefore]).catch(() => {});
-          } else if (item.applyMode === 'three-way') {
-            await runGit(item.repository.path, ['reset', '--mixed', '--quiet', 'HEAD']).catch(() => {});
-          }
+          // git apply without --reject is atomic. Never hard-reset a target
+          // that another task or the user could have edited since preflight.
           throw new ApplyConflictError(item.repository, error, true);
         }
         applied.push(item);
@@ -680,8 +965,26 @@ class ResultService {
       if (task.treeId) {
         const commitMessage = validateCommitMessage(task.result.commitMessage);
         for (const item of applied) {
-          await runGit(item.repository.path, ['add', '-A', '--', '.']);
-          await runGit(item.repository.path, ['commit', '-m', commitMessage]);
+          if (item.changedBefore) {
+            const paths = await pathsInPatch(item.repository.path, item.patch.localPath);
+            if (!paths.length || paths.some((file) => item.changedBefore.has(file))) {
+              // Do not commit the user's existing edits to files touched by
+              // this patch. Leave the safely applied result uncommitted.
+              commitDeferredRepositories.push(item.repository.id);
+              continue;
+            }
+            try {
+              // --only commits just the patch's files, not other staged or
+              // unstaged work already present in this coding tree.
+              await runGit(item.repository.path, ['commit', '--only', '-m', commitMessage, '--', ...paths]);
+            } catch {
+              commitDeferredRepositories.push(item.repository.id);
+              continue;
+            }
+          } else {
+            await runGit(item.repository.path, ['add', '-A', '--', '.']);
+            await runGit(item.repository.path, ['commit', '-m', commitMessage]);
+          }
           const { stdout } = await runGit(item.repository.path, ['rev-parse', 'HEAD']);
           committed.push({ ...item, commit: stdout.trim(), message: commitMessage });
         }
@@ -699,7 +1002,10 @@ class ResultService {
           headAfter: current.baseCommit || null,
           indexApplied: previousState
             ? Boolean(previousState.indexApplied)
-            : appliedItem?.applyMode === 'three-way',
+            : Boolean(appliedItem?.indexApplied),
+          alreadyApplied: Boolean(context.alreadyApplied),
+          appliedPatchPath: appliedItem?.patch.localPath || null,
+          commitDeferred: commitDeferredRepositories.includes(repositoryId),
           fingerprintAfter: await fingerprintRepository(repository.path),
           indexFingerprintAfter: await fingerprintIndex(repository.path),
         });
@@ -707,7 +1013,9 @@ class ResultService {
     } catch (error) {
       for (const item of [...committed].reverse()) {
         try {
-          await runGit(item.repository.path, ['reset', '--hard', `${item.commit}^`]);
+          // Keep any pre-existing or concurrent user edits even when a later
+          // repository fails after this tree commit was created.
+          await runGit(item.repository.path, ['reset', '--keep', `${item.commit}^`]);
         } catch {
           // Preserve the original error and the worktree for manual recovery.
         }
@@ -715,15 +1023,12 @@ class ResultService {
       for (const item of [...applied].reverse()) {
         if (committed.some((commit) => commit.repository.path === item.repository.path)) continue;
         try {
-          if (item.wasClean && item.headBefore) {
-            await runGit(item.repository.path, ['reset', '--hard', item.headBefore]);
-          } else if (item.replacement) {
+          if (item.replacement) {
             await applyPatch(item.repository.path, item.patch.localPath, {
               reverse: true,
               index: item.indexApplied,
             });
           } else {
-            await runGit(item.repository.path, ['reset', '--mixed', '--quiet', 'HEAD']).catch(() => {});
             await applyPatch(item.repository.path, item.patch.localPath, { reverse: true });
           }
         } catch {
@@ -732,18 +1037,17 @@ class ResultService {
       }
 
       if (error instanceof ApplyConflictError) {
-        return this.markConflicted(
-          task,
-          error.repository,
-          error.originalError,
-          error.applyAttempted,
-        );
+        const unmerged = await listConflictedFiles(error.repository.path).catch(() => []);
+        if (unmerged.length || error.files.length) {
+          return this.markConflicted(task, error.repository, error.originalError,
+            error.applyAttempted, error.files);
+        }
       }
 
       task = await this.taskService.transitionTask(
         taskId,
         ['ready', 'failed', 'conflicted'],
-        { state: 'failed', error: error.message },
+        { state: 'failed', error: error.message, result: { ...task.result, conflicts: [] } },
         'record its apply failure',
       );
       await this.onEvent({ type: 'task-failed', task, message: error.message });
@@ -764,7 +1068,9 @@ class ResultService {
       appliedResult: null,
       result: {
         ...task.result,
+        conflicts: [],
         commits: [...previousCommits, ...newCommits],
+        commitDeferredRepositories,
         appliedRepositories,
       },
     }, 'mark its result applied');
@@ -812,8 +1118,11 @@ class ResultService {
     return this.taskService.setTarget(task.taskId, { repositoryPath: source.path, tree: null });
   }
 
-  async markConflicted(task, repository, error, applyAttempted = false) {
-    const files = await listConflictedFiles(repository.path).catch(() => []);
+  async markConflicted(task, repository, error, applyAttempted = false, predictedFiles = []) {
+    const files = [...new Set([
+      ...await listConflictedFiles(repository.path).catch(() => []),
+      ...predictedFiles,
+    ])];
     const detail = String(error?.message || error || 'The patch did not apply cleanly.');
     const message = files.length
       ? `${repository.name} has merge conflicts in ${files.length} file${files.length === 1 ? '' : 's'}.`
@@ -876,10 +1185,11 @@ class ResultService {
         for (const patch of [...task.result.patches].reverse()) {
           const repository = task.repositories.find((item) => item.id === patch.id);
           const body = await fs.readFile(patch.localPath);
-          if (body.length === 0) continue;
-          await applyPatch(repository.path, patch.localPath, {
+          const appliedState = appliedStates.get(repository.id);
+          if (body.length === 0 || appliedState?.alreadyApplied) continue;
+          await applyPatch(repository.path, appliedState?.appliedPatchPath || patch.localPath, {
             reverse: true,
-            index: Boolean(appliedStates.get(repository.id)?.indexApplied),
+            index: Boolean(appliedState?.indexApplied),
           });
         }
       }

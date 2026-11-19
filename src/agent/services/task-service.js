@@ -8,6 +8,7 @@ const {
   createSnapshotBundle,
   createWorkingSnapshotBundle,
   inspectRepository,
+  listBranches,
   runGit,
 } = require('./git');
 const { IacService } = require('./iac-service');
@@ -172,6 +173,12 @@ You are answering a question supplied by the user through Patchwork IDE. The upl
 4. Inspect relevant source, history, and captured working changes. When \`workingChanges\` is true, read \`workingStatus\` and inspect \`git diff --binary <sourceHead> <baseCommit> -- .\` when \`sourceHead\` is present.${includeIac ? `
 5. Treat every bundled entry in \`manifest.json.iac_repos\` as read-only infrastructure context. Clone it from \`iac/<...>\`, check out its supplied \`baseCommit\`, and inspect it only when relevant.` : ''}
 
+Repository entries may also include \`includedBranches\`, listing explicitly selected
+local or remote-tracking refs bundled as additional history. The supplied
+\`baseCommit\` remains the default checkout. Inspect or check out these refs
+when the task requires comparing or working across branches; do not modify
+read-only context repositories.
+
 Repository entries may include configured \`access\`, \`origin\`, and \`relations\`. \`access\` preserves whether the user selected a repository as \`edit\` or \`context\`; an Ask task is still globally read-only. A \`submodule\` relation identifies the parent repository by \`parentRepositoryId\`, gives its relative \`path\`, and records the parent's gitlink commit so you can reason about repository relationships without local absolute paths.
 
 ${promptInstructions}${skillInstructions}## Sandbox constraints
@@ -199,6 +206,11 @@ The uploaded ZIP is a self-contained task package containing Git bundles. Extrac
 5. Verify that \`git rev-parse HEAD\` exactly equals the supplied \`baseCommit\` before editing.
 6. The bundle contains the repository history reachable from the supplied task tip. Inspect relevant history before changing code.${includeIac ? `
 7. If \`manifest.json.iac_repos\` is present, treat every entry with a \`bundleFile\` as read-only infrastructure context. Clone each IaC bundle from \`iac/<...>\` into \`workspace/iac/<id>\`, check out its supplied \`baseCommit\`, and verify \`git rev-parse HEAD\`. Do not edit IaC repositories and never include IaC paths in returned result patches; entries without a bundle were skipped during packaging.` : ''}
+
+Repository entries may also include \`includedBranches\`, listing local or remote-tracking
+refs chosen for the package. The \`baseCommit\` remains the original checkout
+and should be used for returned patches. Selected refs provide additional branch
+history to inspect without changing the default checkout.
 
 Repository entries may include configured \`access\`, \`origin\`, and \`relations\`. \`access\` preserves whether the user selected a repository as \`edit\` or \`context\`; an Ask task is still globally read-only. A \`submodule\` relation identifies the parent repository by \`parentRepositoryId\`, gives its relative \`path\`, and records the parent's gitlink commit so you can reason about repository relationships without local absolute paths.
 
@@ -372,7 +384,7 @@ function conflictMarkdown(context, patchFiles) {
   const patches = patchFiles.map((item) => `- \`${item.file}\` for repository \`${item.id}\``).join('\n');
   return `# Conflict resolution context
 
-Patchwork could not cleanly apply the result from task \`${context.originalTaskId}\` because the coding tree changed or Git reported merge conflicts.
+Patchwork could not cleanly apply the result from task \`${context.originalTaskId}\` because the target diverged, Git reported merge conflicts, or the original blobs needed for a three-way merge were unavailable.
 
 ## Current conflict files
 
@@ -388,7 +400,7 @@ ${patches || '- No non-empty original patch was available.'}
 ${String(context.error || 'The patch did not apply cleanly.').replaceAll('```', "'''")}
 \`\`\`
 
-The bundled repository base captures the selected repository exactly as it exists now, including unstaged files and conflict markers. Inspect \`git status\`, \`git diff\`, every conflict marker, and the original result patch before editing. Resolve the conflict as part of the requested task; do not merely describe a resolution.
+The bundled repository base captures the selected repository exactly as it exists now, including unstaged files and any conflict markers. A standalone import may fail before Git can create conflict markers, especially when the original blobs are missing. Inspect \`git status\`, \`git diff\`, any conflict markers, and every original result patch before editing. Preserve the target's existing work and integrate all pending patches manually where necessary; do not merely describe a resolution.
 `;
 }
 
@@ -573,6 +585,7 @@ class TaskService {
       const { packagePath } = await this.createPackage({
         repositories: input.repositories,
         includeIac: input.includeIac,
+        branchSelections: input.branchSelections,
       }, { exportDirectory: directory });
       return await fs.readFile(packagePath);
     } finally {
@@ -635,6 +648,41 @@ class TaskService {
         relations,
       });
     }
+    // The checkout remains the base revision. Additional selected refs are bundled
+    // for task packages as well as standalone exports, without checking them out.
+    const exportBranches = new Map();
+    {
+      const selections = new Map();
+      if (input.branchSelections != null && !Array.isArray(input.branchSelections)) {
+        throw new Error('Invalid branch selection.');
+      }
+      for (const selection of input.branchSelections || []) {
+        if (!selection || typeof selection.path !== 'string' || !Array.isArray(selection.refs)) {
+          throw new Error('Invalid branch selection.');
+        }
+        const selectedPath = await fs.realpath(selection.path);
+        if (selections.has(selectedPath) || !repositories.some((item) => item.path === selectedPath)) {
+          throw new Error('Branch selection refers to an unknown or duplicate repository.');
+        }
+        selections.set(selectedPath, selection.refs);
+      }
+      for (const repository of repositories) {
+        const available = await listBranches(repository);
+        const availableByRef = new Map(available.map((branch) => [branch.ref, branch]));
+        const requested = selections.get(repository.path) || [];
+        const selected = new Set();
+        for (const ref of requested) {
+          if (typeof ref !== 'string' || !availableByRef.has(ref)) {
+            throw new Error(`A selected branch in ${repository.name} is no longer available. Refresh the branch picker.`);
+          }
+          selected.add(ref);
+        }
+        const current = available.find((branch) => branch.current);
+        if (current) selected.add(current.ref);
+        exportBranches.set(repository.path, available.filter((branch) => selected.has(branch.ref)));
+      }
+    }
+
     const repositoryIdsByPath = new Map(repositories.map((repository) => [repository.path, repository.id]));
     const taskId = crypto.randomUUID();
     const taskDir = exportDirectory || this.taskDirectory(taskId);
@@ -740,9 +788,11 @@ class TaskService {
         }));
       const bundleFile = `repositories/${repository.id}.bundle`;
       const bundlePath = path.join(taskDir, bundleFile);
+      const includedBranches = exportBranches.get(repository.path);
+      const revisions = ['HEAD', ...includedBranches.map((branch) => branch.ref)];
       let taskRepository;
       if (repository.hasHead && repository.isClean) {
-        await createBundle(repository, bundlePath);
+        await createBundle(repository, bundlePath, revisions);
         taskRepository = {
           ...repository,
           sourceHead: repository.baseCommit,
@@ -754,7 +804,8 @@ class TaskService {
       } else if (repository.hasHead) {
         const snapshotPath = path.join(taskDir, '.snapshot', repository.id);
         try {
-          const snapshot = await createWorkingSnapshotBundle(repository, snapshotPath, bundlePath);
+          const snapshot = await createWorkingSnapshotBundle(repository, snapshotPath, bundlePath,
+            revisions);
           taskRepository = {
             ...repository,
             sourceHead: repository.baseCommit,
@@ -784,6 +835,7 @@ class TaskService {
           await fs.rm(snapshotPath, { recursive: true, force: true });
         }
       }
+      taskRepository.includedBranches = includedBranches;
       taskRepository.readOnly = readOnly;
       taskRepository.access = readOnly ? 'context' : 'edit';
       taskRepository.configuredAccess = requested.access === 'context' ? 'context' : 'edit';
@@ -794,6 +846,7 @@ class TaskService {
         id: repository.id,
         name: repository.name,
         branch: repository.branch,
+        includedBranches,
         baseCommit: taskRepository.baseCommit,
         sourceHead: taskRepository.sourceHead,
         snapshot: taskRepository.isSnapshot,
@@ -839,6 +892,11 @@ This archive contains the selected Git repositories and no task.
 Read manifest.json for each repository's bundleFile and baseCommit. Clone each
 bundle into a separate directory and check out its baseCommit to restore the
 captured files, including any uncommitted changes represented by a snapshot.
+The includedBranches array lists the selected local and remote-tracking refs for
+that repository. The checkout's baseCommit remains the default working tree;
+selected local branches are available to check out after cloning. If a selected
+remote-tracking ref is not present in the clone, fetch it explicitly from the
+bundle using its includedBranches ref name.
 Submodule repositories are bundled separately; use their relations in the manifest.
 Any iac_repos entries are read-only infrastructure context.
 `

@@ -21,6 +21,7 @@ function createTaskInput(composer, chatgptProject = null) {
     model: composer.model,
     reasoningMode: composer.reasoningMode,
     includeIac: composer.includeIac,
+    branchSelections: composer.treeSelection ? [] : (composer.branchSelections || []),
     answerOnly: composer.mode === 'ask',
     chatgptProject,
   };

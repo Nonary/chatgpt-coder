@@ -419,6 +419,10 @@ function renderComposer(ctx) {
     modelButton.setAttribute('aria-label', `Model and reasoning: ${configuration}`);
     modeLabel.textContent = TASK_MODE_LABELS[currentComposer.mode] || TASK_MODE_LABELS.ask;
     modeButton.setAttribute('aria-label', `Composer mode: ${TASK_MODE_LABELS[currentComposer.mode] || TASK_MODE_LABELS.ask}`);
+    const extras = (currentComposer.branchSelections || [])
+      .reduce((total, selection) => total + selection.refs.length, 0);
+    branchesButton.textContent = extras ? `Branches · ${extras} extra` : 'Branches · Checkout only';
+    branchesButton.disabled = Boolean(currentComposer.treeSelection);
     const target = composerTargetSummary(currentState);
     targetSummary.textContent = target;
     targetSummary.title = target;
@@ -524,6 +528,12 @@ function renderComposer(ctx) {
     return controller;
   }
 
+  const branchesButton = h('button', {
+    type: 'button',
+    title: 'Choose additional local or remote branches for the new task',
+    onclick: () => ctx.actions.chooseTaskBranches(),
+  }, 'Branches · Checkout only');
+
   const root = h(
     'div',
     { class: 'composer-root' },
@@ -537,9 +547,10 @@ function renderComposer(ctx) {
         h('span', { class: 'composer-target-label' }, 'Target:'),
         targetSummary,
       ),
+      branchesButton,
       h('button', {
         type: 'button',
-        title: 'Download the selected repositories without creating a task',
+        title: 'Export selected repositories and choose additional branches',
         onclick: () => ctx.actions.exportBundle(),
       }, 'Export bundle'),
       settingsButton,

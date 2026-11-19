@@ -12,6 +12,7 @@ const MISSING_TREE_VALUE = '__missing__';
 function canChangeTaskTarget(task) {
   return Boolean(task)
     && !task.summaryOnly
+    && !task.standaloneImport
     && taskHasAgentTurn(task)
     && ['prepared', 'submitted', 'ready', 'failed', 'conflicted'].includes(task.state)
     && (task.repositories || []).filter((repository) => !repository.readOnly).length === 1;
@@ -227,7 +228,7 @@ function renderResultCard(ctx, task) {
       ? h('button', { class: 'secondary', onclick: () => ctx.actions.openTaskInSource(task.taskId) },
         writableRepositories.length > 1 ? 'Open repositories in Source Control' : 'Open in Source Control')
       : null,
-    task.state === 'conflicted'
+    ['failed', 'conflicted'].includes(task.state) && task.result?.patches?.length && !task.standaloneImport
       ? h('button', { class: 'primary', onclick: () => ctx.actions.retryApply(task.taskId) }, 'Retry apply')
       : null,
     task.state === 'conflicted'
@@ -243,6 +244,10 @@ function renderResultCard(ctx, task) {
     { class: 'card' },
     h('h3', {}, 'Result'),
     h('p', { class: 'muted', style: { margin: '0' } }, task.result.summary || 'The returned result passed validation.'),
+    task.state === 'applied' && task.result.commitDeferredRepositories?.length
+      ? h('p', { class: 'field-help' },
+        'The result was applied, but a coding-tree commit was deferred to avoid including existing local edits. Review and commit the changes in Source Control.')
+      : null,
     patches,
     actions,
   );
@@ -262,6 +267,11 @@ function renderTaskDetail(ctx, task, { followUpComposer = null } = {}) {
       ? new Date(task.chatFinishedAt || currentTurn?.completedAt).getTime()
       : Date.now()))
     : null;
+
+  const branchContext = (task.repositories || []).flatMap((repository) => {
+    const extras = (repository.includedBranches || []).filter((branch) => !branch.current);
+    return extras.length ? [`${repository.name}: ${extras.map((branch) => branch.name).join(', ')}`] : [];
+  });
 
   const primaryActions = h(
     'div',
@@ -312,6 +322,9 @@ function renderTaskDetail(ctx, task, { followUpComposer = null } = {}) {
       h('h2', { style: { margin: '0', fontSize: '16px' } }, title),
       h('p', { class: 'muted', style: { margin: '0' } }, task.error || copy),
       h('p', { class: 'field-help' }, `${taskLabel(task)} · created ${formatDateTime(task.createdAt)}`),
+      branchContext.length
+        ? h('p', { class: 'field-help' }, `Additional branches: ${branchContext.join(' · ')}`)
+        : null,
       primaryActions,
     ),
     renderTargetCard(ctx, task),

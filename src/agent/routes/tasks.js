@@ -27,6 +27,23 @@ function sanitizeUploadName(value) {
   return safe && safe !== '.' && safe !== '..' ? safe.slice(0, 180) : 'attachment';
 }
 
+async function resolveExportRepositories(body, gitService, worktreeService) {
+  let repositories = await gitService.resolveTaskRepositories(
+    Array.isArray(body.repositories) ? body.repositories : [], body.submodules,
+  );
+  if (body.treeId) {
+    const tree = await worktreeService.inspect(await worktreeService.get(body.treeId));
+    if (!tree.available) throw new Error(tree.error || 'The selected coding tree is unavailable.');
+    if (repositories.length === 0) {
+      repositories = await gitService.resolveTaskRepositories(
+        [{ path: tree.repositoryPath }], body.submodules,
+      );
+    }
+    repositories = await resolveTreeTaskRepositories(tree, repositories);
+  }
+  return repositories;
+}
+
 function register(router, context) {
   const {
     emit, gitService, promptService, resultService, skillService, taskService, worktreeService, uploadsRoot,
@@ -44,27 +61,30 @@ function register(router, context) {
     return { name, path: filePath, size: rawBody.length };
   });
 
+  router.post('/v1/bundles/branches', async ({ body }) => {
+    const repositories = await resolveExportRepositories(body, gitService, worktreeService);
+    if (repositories.length === 0) throw new Error('Add at least one Git repository.');
+    return { repositories: await Promise.all(repositories.map((repository) => gitService.branches(repository.path))) };
+  });
+
   router.post('/v1/bundles/export', async ({ body, response }) => {
-    let repositories = await gitService.resolveTaskRepositories(
-      Array.isArray(body.repositories) ? body.repositories : [],
-      body.submodules,
-    );
-    if (body.treeId) {
-      const tree = await worktreeService.inspect(await worktreeService.get(body.treeId));
-      if (!tree.available) throw new Error(tree.error || 'The selected coding tree is unavailable.');
-      if (repositories.length === 0) {
-        repositories = await gitService.resolveTaskRepositories(
-          [{ path: tree.repositoryPath }], body.submodules,
-        );
-      }
-      repositories = await resolveTreeTaskRepositories(tree, repositories);
-    }
-    const buffer = await taskService.exportBundle({ repositories, includeIac: body.includeIac });
+    const repositories = await resolveExportRepositories(body, gitService, worktreeService);
+    const buffer = await taskService.exportBundle({
+      repositories, includeIac: body.includeIac, branchSelections: body.branchSelections,
+    });
     sendBuffer(response, 200, buffer, 'application/zip', {
       'Content-Disposition': 'attachment; filename="patchwork-repositories.zip"',
     });
     return null;
   });
+
+  router.post('/v1/results/inspect', async ({ body }) => (
+    resultService.inspectStandalone(body.text)
+  ));
+
+  router.post('/v1/results/apply', async ({ body }) => (
+    resultService.applyStandalone(body.text, body.targets)
+  ));
 
   router.get('/v1/tasks', async () => ({ tasks: await taskService.listTasks() }));
 
@@ -339,8 +359,8 @@ function register(router, context) {
 
   router.post('/v1/tasks/:taskId/retry-apply', async ({ params }) => {
     const task = await taskService.getTask(params.taskId);
-    if (task.state !== 'conflicted' || !task.result?.patches?.length) {
-      throw new Error('This task does not have a result conflict to retry.');
+    if (!['failed', 'conflicted'].includes(task.state) || !task.result?.patches?.length) {
+      throw new Error('This task does not have a failed result application to retry.');
     }
     return { task: await resultService.apply(task.taskId) };
   });
@@ -433,7 +453,9 @@ function register(router, context) {
     if (task.state !== 'conflicted' || !task.result?.patches?.length) {
       throw new Error('This task does not have a result conflict to resolve.');
     }
-    task = await resultService.apply(task.taskId);
+    // Standalone conflicts have no original task/base to retry against. Keep
+    // all patches pending and package them with the current target snapshots.
+    if (!task.standaloneImport) task = await resultService.apply(task.taskId);
     if (task.state === 'applied') return { task, resolutionTask: null };
     if (task.state !== 'conflicted') {
       throw new Error('The result could not be retried before conflict resolution.');
@@ -447,7 +469,9 @@ function register(router, context) {
         if (inspected.available) tree = inspected;
       }
     }
-    if (!tree) tree = await worktreeService.findForTask(task);
+    // Do not implicitly substitute an attached worktree for an explicitly
+    // mapped standalone target (or drop other mapped repositories).
+    if (!tree && !task.standaloneImport) tree = await worktreeService.findForTask(task);
     const writableRepositories = task.repositories
       .filter((repository) => !repository.readOnly)
       .map((repository) => ({ path: repository.path }));
@@ -458,7 +482,7 @@ function register(router, context) {
     if (repositories.length === 0) throw new Error('This conflicted task has no writable repository to resolve.');
 
     const conflict = task.result.conflicts?.[0] || {};
-    await resultService.prepareConflictResolution(task.taskId);
+    if (!task.standaloneImport) await resultService.prepareConflictResolution(task.taskId);
     const resolutionTask = await taskService.createTask({
       taskText: buildConflictResolutionTaskText(task, conflict, body.additionalInstructions),
       repositories,
